@@ -96,9 +96,30 @@ export function computeProfileFingerprint(
       typeof profile.completedSimilarProjectsCount === "number"
         ? profile.completedSimilarProjectsCount
         : null,
+    relevantProjectExperience: (profile.relevantProjectExperience || "").trim(),
+    hasGovtOrPsuExperience:
+      typeof profile.hasGovtOrPsuExperience === "boolean"
+        ? profile.hasGovtOrPsuExperience
+        : null,
+    netWorthCrores:
+      typeof profile.netWorthCrores === "number" ? profile.netWorthCrores : null,
+    workingCapitalCrores:
+      typeof profile.workingCapitalCrores === "number"
+        ? profile.workingCapitalCrores
+        : null,
   };
 
   return JSON.stringify(normalized);
+}
+
+export function isProfileSnapshotOutdated(
+  storedFingerprint: string | undefined,
+  currentProfile: CompanyProfile | null | undefined
+): boolean {
+  if (!storedFingerprint || storedFingerprint === "legacy:unknown") {
+    return false;
+  }
+  return storedFingerprint !== computeProfileFingerprint(currentProfile ?? null);
 }
 
 export function getProfileDisplayLabel(
@@ -350,13 +371,10 @@ function evaluateStoredRawPayload(
   }
 
   const isMockAnalysis = isMockAnalysisResult(record.analysis, record.providerInfo);
-  const currentFingerprint = computeProfileFingerprint(
-    options.currentProfile ?? null
+  const isProfileOutdated = isProfileSnapshotOutdated(
+    record.profileFingerprint,
+    options.currentProfile
   );
-  const isProfileOutdated =
-    record.profileFingerprint !== "legacy:unknown"
-      ? record.profileFingerprint !== currentFingerprint
-      : false;
 
   const expectedDoc = options.expectedDocumentName?.trim();
   if (

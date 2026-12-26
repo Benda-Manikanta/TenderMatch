@@ -15,6 +15,10 @@ import {
   evaluateLocationMatch,
   evaluateTurnoverRequirement,
 } from "@/lib/eligibility";
+import {
+  getTenderLifecycleInfo,
+  matchesLifecycleFilter,
+} from "@/lib/tenderLifecycle";
 
 /**
  * Canonical classification mapping from 0-100 score to MatchStatus.
@@ -69,18 +73,68 @@ export function matchesScoreRange(score: number, scoreRange: string): boolean {
   }
 }
 
+export function getAvailableTenderCategories(tenders: Tender[]): string[] {
+  return Array.from(new Set(tenders.map((t) => t.category).filter(Boolean))).sort();
+}
+
+const KNOWN_INDIAN_REGIONS = [
+  "Pan-India",
+  "New Delhi",
+  "Delhi NCR",
+  "Maharashtra",
+  "Karnataka",
+  "Gujarat",
+  "Haryana",
+  "Tamil Nadu",
+  "Telangana",
+  "Uttar Pradesh",
+  "West Bengal",
+  "Rajasthan",
+  "Madhya Pradesh",
+];
+
+/**
+ * Derives filterable location options dynamically from the active tender list so
+ * every tender can be located without relying on incomplete hardcoded lists.
+ */
+export function getAvailableTenderLocations(tenders: Tender[]): string[] {
+  const options = new Set<string>();
+
+  for (const tender of tenders) {
+    const loc = (tender.location || "").trim();
+    if (!loc) continue;
+
+    const lower = loc.toLowerCase();
+    let matchedKnown = false;
+    for (const region of KNOWN_INDIAN_REGIONS) {
+      if (lower.includes(region.toLowerCase())) {
+        options.add(region);
+        matchedKnown = true;
+      }
+    }
+
+    if (!matchedKnown) {
+      options.add(loc);
+    }
+  }
+
+  return Array.from(options).sort((a, b) => a.localeCompare(b));
+}
+
 export function filterAndSortTenders(
   items: EvaluatedTender[],
-  filters: Partial<FilterOptions>
+  filters: Partial<FilterOptions> & { referenceDate?: Date | string }
 ): EvaluatedTender[] {
   const {
     searchQuery = "",
     category = "",
     location = "",
     matchStatus = "",
+    lifecycleStatus = "all",
     scoreRange = "all",
     worthReviewingOnly = false,
     sortBy = "best_match",
+    referenceDate,
   } = filters;
 
   const trimmedQuery = searchQuery.trim().toLowerCase();
@@ -111,6 +165,13 @@ export function filterAndSortTenders(
         return false;
       }
 
+      if (lifecycleStatus && lifecycleStatus !== "all") {
+        const info = getTenderLifecycleInfo(tender, referenceDate);
+        if (!matchesLifecycleFilter(info, lifecycleStatus)) {
+          return false;
+        }
+      }
+
       if (!matchesScoreRange(score, scoreRange)) {
         return false;
       }
@@ -132,10 +193,17 @@ export function filterAndSortTenders(
         );
       }
       if (sortBy === "closing_soon") {
-        return (
-          new Date(a.tender.closingDate).getTime() -
-          new Date(b.tender.closingDate).getTime()
-        );
+        const infoA = getTenderLifecycleInfo(a.tender, referenceDate);
+        const infoB = getTenderLifecycleInfo(b.tender, referenceDate);
+        if (infoA.isPastDeadline !== infoB.isPastDeadline) {
+          return infoA.isPastDeadline ? 1 : -1;
+        }
+        const timeA = new Date(a.tender.closingDate).getTime();
+        const timeB = new Date(b.tender.closingDate).getTime();
+        if (infoA.isPastDeadline && infoB.isPastDeadline) {
+          return timeB - timeA;
+        }
+        return timeA - timeB;
       }
       if (sortBy === "highest_value") {
         return b.tender.estimatedValue - a.tender.estimatedValue;

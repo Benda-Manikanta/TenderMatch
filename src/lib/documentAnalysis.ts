@@ -167,13 +167,30 @@ export function analyzeTenderDocument(
       /\b(?:year|yrs?|tenure)\b/i.test(r.requirement)
     ) || experienceRequirements[0];
   const industryEval = evaluateIndustryMatch(tender.category, profile);
-  const locationEval = evaluateLocationMatch(tender.location, profile);
+    const locationEval = evaluateLocationMatch(tender.location, profile);
   const certSetEval = evaluateCertificationSet(
     tender.requiredCertifications,
     profile
   );
 
-  // Build Side-by-Side Comparison
+  // Geographical Demo Metadata Item (clearly labeled as Demo Catalog Scope, never PDF extraction)
+  const geographicalRequirements: ExtractedRequirement[] = [
+    {
+      id: `geo-${tender.id}-demo`,
+      category: "geographical",
+      requirement: `Demo catalog deployment jurisdiction: ${tender.location}`,
+      extractedValue: tender.location,
+      companyValue:
+        profile?.operatingStates?.join(", ") ||
+        profile?.businessLocation ||
+        "Not configured",
+      status: locationEval.status,
+      explanation: `${locationEval.explanation} (Derived from demo catalog metadata rather than PDF text extraction.)`,
+      sourceReference: "Demo Catalog Metadata (Mock Mode)",
+    },
+  ];
+
+  // Side-by-Side Comparison
   const sideBySideComparison: ComparisonItem[] = [
     {
       id: "comp-turnover",
@@ -256,6 +273,7 @@ export function analyzeTenderDocument(
     technicalRequirements,
     certificationRequirements,
     legalRegistrationRequirements,
+    geographicalRequirements,
     requiredDocuments: template.requiredDocuments,
     importantDates: template.importantDates,
     feesAndEMD: template.feesAndEMD,

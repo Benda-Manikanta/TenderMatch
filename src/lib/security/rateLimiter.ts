@@ -24,6 +24,7 @@ export interface RateLimitDecision {
   remaining: number;
   resetAtMs: number;
   retryAfterSeconds: number;
+  recordedAtMs?: number;
   reason?: "client_limit_exceeded" | "global_limit_exceeded" | "duplicate_in_flight";
 }
 
@@ -175,7 +176,35 @@ export function consumeAnalysisRateLimit(
     remaining: Math.max(0, config.maxRequestsPerWindow - existing.length),
     resetAtMs: now + config.windowMs,
     retryAfterSeconds: 0,
+    recordedAtMs: now,
   };
+}
+
+/**
+ * Refunds a previously recorded rate-limit entry when the request aborted before
+ * reaching AI execution due to server configuration error or unexecuted work.
+ */
+export function refundAnalysisRateLimit(
+  clientKey: string,
+  recordedAtMs: number | undefined
+): void {
+  if (typeof recordedAtMs !== "number") return;
+
+  const clientList = clientBuckets.get(clientKey);
+  if (clientList) {
+    const idx = clientList.lastIndexOf(recordedAtMs);
+    if (idx !== -1) {
+      clientList.splice(idx, 1);
+      if (clientList.length === 0) {
+        clientBuckets.delete(clientKey);
+      }
+    }
+  }
+
+  const gIdx = globalTimestamps.lastIndexOf(recordedAtMs);
+  if (gIdx !== -1) {
+    globalTimestamps.splice(gIdx, 1);
+  }
 }
 
 export function buildDocumentFingerprint(

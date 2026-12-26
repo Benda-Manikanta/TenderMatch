@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { runDocumentAnalysis, DocumentAnalysisValidationError } from "@/lib/ai/service";
-import { getActiveProviderInfo } from "@/lib/ai/provider";
+import { getActiveProviderInfo, getActiveProviderStatus } from "@/lib/ai/provider";
 import {
+  OpenAICancelledError,
   OpenAIConfigError,
   OpenAIRateLimitError,
   OpenAITimeoutError,
@@ -34,6 +35,7 @@ import {
   buildDocumentFingerprint,
   consumeAnalysisRateLimit,
   getClientIdentifier,
+  refundAnalysisRateLimit,
   releaseInFlightAnalysisLock,
 } from "@/lib/security/rateLimiter";
 
@@ -103,12 +105,20 @@ function sanitizeAnalysisError(err: unknown): SanitizedApiError {
     };
   }
 
+  if (err instanceof OpenAICancelledError) {
+    return {
+      status: 499,
+      code: "REQUEST_CANCELLED",
+      error: "Document analysis request was cancelled before completion.",
+    };
+  }
+
   if (err instanceof OpenAIConfigError) {
     return {
       status: 503,
       code: "AI_SERVICE_UNAVAILABLE",
       error:
-        "Live AI document analysis is temporarily unavailable due to server configuration. Please try again later.",
+        "Live AI document analysis is temporarily unavailable due to server configuration. Configure live credentials or switch to explicit demo mode.",
     };
   }
 
@@ -158,7 +168,7 @@ function sanitizeAnalysisError(err: unknown): SanitizedApiError {
       status: 503,
       code: "AI_SERVICE_UNAVAILABLE",
       error:
-        "Live AI document analysis is temporarily unavailable due to server configuration. Please try again later.",
+        "Live AI document analysis is temporarily unavailable due to server configuration. Configure live credentials or switch to explicit demo mode.",
     };
   }
 
@@ -197,7 +207,7 @@ function sanitizeAnalysisError(err: unknown): SanitizedApiError {
   if (lower.includes("scanned or image-based") || lower.includes("failed to parse pdf")) {
     return {
       status: 422,
-      code: "PDF_EXTRACTION_FAILED",
+      code: "PDF_TEXT_EXTRACTION_FAILED",
       error:
         "Unable to extract readable text from this PDF. Ensure the document is not corrupted or image-only.",
     };
@@ -213,6 +223,9 @@ function sanitizeAnalysisError(err: unknown): SanitizedApiError {
 export async function POST(request: NextRequest) {
   let activeLockKey: string | null = null;
   let lockTransferredToStream = false;
+  let rateClientKey: string | null = null;
+  let recordedRateTimestamp: number | undefined;
+  let activeRateHeaders: Record<string, string> | undefined;
 
   try {
     // 1. Validate Content-Type and upper request Content-Length before buffering body
@@ -248,6 +261,9 @@ export async function POST(request: NextRequest) {
     const tenderIdEntry = formData.get("tenderId");
     const profileEntry = formData.get("companyProfile");
     const metadataEntry = formData.get("metadata");
+    const demoModeEntry = formData.get("demoMode");
+    const explicitDemoRequested =
+      typeof demoModeEntry === "string" && demoModeEntry.trim().toLowerCase() === "true";
 
     // 2. Validate tenderId against format and catalog
     const tenderIdCheck = validateTenderIdInput(tenderIdEntry);
@@ -340,7 +356,7 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // 7. Enforce duplicate in-flight lock and sliding-window rate limits BEFORE PDF structure parsing / AI calls
+    // 7. Duplicate in-flight lock BEFORE structure/AI work
     const clientKey = getClientIdentifier(request);
     const lockKey = buildDocumentFingerprint(clientKey, tender.id, bytes);
 
@@ -354,8 +370,40 @@ export async function POST(request: NextRequest) {
     }
     activeLockKey = lockKey;
 
+    // 8. Verify PDF structure, encryption, and safe page limits before charging rate-limit quota
+    try {
+      await verifyPdfStructure(bytes);
+    } catch (pdfErr: unknown) {
+      console.error(
+        "[TenderMatch API] PDF structure check failed:",
+        sanitizeLogError(pdfErr)
+      );
+      const safe = sanitizeAnalysisError(pdfErr);
+      return jsonError(safe.error, safe.code, safe.status);
+    }
+
+    // 9. Preflight AI configuration check BEFORE deducting user's rate-limit quota
+    const providerStatus = getActiveProviderStatus();
+    const allowExplicitDemo =
+      explicitDemoRequested && providerStatus.canUseExplicitDemo;
+
+    if (providerStatus.status === "unconfigured" && !allowExplicitDemo) {
+      const configErr = new OpenAIConfigError(
+        "Live AI provider credentials are not configured."
+      );
+      console.error(
+        "[TenderMatch API] Error in /api/analyze-tender:",
+        sanitizeLogError(configErr)
+      );
+      const safe = sanitizeAnalysisError(configErr);
+      return jsonError(safe.error, safe.code, safe.status);
+    }
+
+    // 10. Consume rate-limit token only for valid, configured analysis requests
     const rateDecision = consumeAnalysisRateLimit(clientKey);
-    const rateHeaders = {
+    rateClientKey = clientKey;
+    recordedRateTimestamp = rateDecision.recordedAtMs;
+    activeRateHeaders = {
       "X-RateLimit-Limit": String(rateDecision.limit),
       "X-RateLimit-Remaining": String(rateDecision.remaining),
       "X-RateLimit-Reset": String(Math.ceil(rateDecision.resetAtMs / 1000)),
@@ -367,26 +415,14 @@ export async function POST(request: NextRequest) {
         "RATE_LIMIT_EXCEEDED",
         429,
         {
-          ...rateHeaders,
+          ...activeRateHeaders,
           "Retry-After": String(rateDecision.retryAfterSeconds),
         }
       );
     }
 
-    // 8. Verify PDF structure, encryption, and safe page limits
-    try {
-      await verifyPdfStructure(bytes);
-    } catch (pdfErr: unknown) {
-      console.error(
-        "[TenderMatch API] PDF structure check failed:",
-        sanitizeLogError(pdfErr)
-      );
-      const safe = sanitizeAnalysisError(pdfErr);
-      return jsonError(safe.error, safe.code, safe.status, rateHeaders);
-    }
-
     const buffer = Buffer.from(arrayBuffer);
-    const analysisInput = {
+    const buildAnalysisInput = (abortSignal: AbortSignal) => ({
       tenderId: tender.id,
       document: {
         name: fileName,
@@ -402,20 +438,29 @@ export async function POST(request: NextRequest) {
         tenderLocation: tender.location,
         tenderValue: tender.estimatedValueFormatted,
       },
-    };
+      abortSignal,
+    });
 
-    // 9. Optional NDJSON progress stream for genuine client processing states
+    // 11. Optional NDJSON progress stream for genuine client processing states
     const acceptHeader = request.headers.get("accept") || "";
     if (acceptHeader.includes("application/x-ndjson")) {
       const encoder = new TextEncoder();
       const lockToRelease = activeLockKey;
+      const recordedTsForStream = recordedRateTimestamp;
+      const streamAbortController = new AbortController();
+      const onRequestAbort = () => streamAbortController.abort();
+      if (request.signal.aborted) {
+        streamAbortController.abort();
+      } else {
+        request.signal.addEventListener("abort", onRequestAbort, { once: true });
+      }
       lockTransferredToStream = true;
 
       const stream = new ReadableStream<Uint8Array>({
         async start(controller) {
           let closed = false;
           const emit = (payload: Record<string, unknown>) => {
-            if (closed || request.signal.aborted) return;
+            if (closed || streamAbortController.signal.aborted) return;
             try {
               controller.enqueue(encoder.encode(`${JSON.stringify(payload)}\n`));
             } catch {
@@ -425,15 +470,20 @@ export async function POST(request: NextRequest) {
 
           try {
             emit({ stage: "extracting" });
-            const analysis = await runDocumentAnalysis({
-              ...analysisInput,
-              onProgress: (stage) => {
-                if (stage === "analyzing") {
-                  emit({ stage: "analyzing" });
-                }
+            const analysis = await runDocumentAnalysis(
+              {
+                ...buildAnalysisInput(streamAbortController.signal),
+                onProgress: (stage) => {
+                  if (stage === "analyzing") {
+                    emit({ stage: "analyzing" });
+                  }
+                },
               },
+              { explicitDemoMode: allowExplicitDemo }
+            );
+            const providerInfo = getActiveProviderInfo({
+              explicitDemoMode: allowExplicitDemo,
             });
-            const providerInfo = getActiveProviderInfo();
             emit({
               stage: "completed",
               success: true,
@@ -441,6 +491,9 @@ export async function POST(request: NextRequest) {
               providerInfo,
             });
           } catch (err: unknown) {
+            if (err instanceof OpenAIConfigError) {
+              refundAnalysisRateLimit(clientKey, recordedTsForStream);
+            }
             console.error(
               "[TenderMatch API] Streaming error in /api/analyze-tender:",
               sanitizeLogError(err)
@@ -453,6 +506,7 @@ export async function POST(request: NextRequest) {
               error: safe.error,
             });
           } finally {
+            request.signal.removeEventListener("abort", onRequestAbort);
             if (lockToRelease) {
               releaseInFlightAnalysisLock(lockToRelease);
             }
@@ -467,6 +521,8 @@ export async function POST(request: NextRequest) {
           }
         },
         cancel() {
+          streamAbortController.abort();
+          request.signal.removeEventListener("abort", onRequestAbort);
           if (lockToRelease) {
             releaseInFlightAnalysisLock(lockToRelease);
           }
@@ -479,14 +535,18 @@ export async function POST(request: NextRequest) {
           "Content-Type": "application/x-ndjson; charset=utf-8",
           "Cache-Control": "no-cache, no-store, no-transform",
           "X-Content-Type-Options": "nosniff",
-          ...rateHeaders,
+          ...activeRateHeaders,
         },
       });
     }
 
-    // 10. Standard JSON execution
-    const analysis = await runDocumentAnalysis(analysisInput);
-    const providerInfo = getActiveProviderInfo();
+    // 12. Standard JSON execution
+    const analysis = await runDocumentAnalysis(buildAnalysisInput(request.signal), {
+      explicitDemoMode: allowExplicitDemo,
+    });
+    const providerInfo = getActiveProviderInfo({
+      explicitDemoMode: allowExplicitDemo,
+    });
 
     return NextResponse.json(
       {
@@ -498,17 +558,20 @@ export async function POST(request: NextRequest) {
         status: 200,
         headers: {
           ...SECURE_JSON_HEADERS,
-          ...rateHeaders,
+          ...activeRateHeaders,
         },
       }
     );
   } catch (err: unknown) {
+    if (err instanceof OpenAIConfigError && rateClientKey) {
+      refundAnalysisRateLimit(rateClientKey, recordedRateTimestamp);
+    }
     console.error(
       "[TenderMatch API] Error in /api/analyze-tender:",
       sanitizeLogError(err)
     );
     const safe = sanitizeAnalysisError(err);
-    return jsonError(safe.error, safe.code, safe.status);
+    return jsonError(safe.error, safe.code, safe.status, activeRateHeaders);
   } finally {
     if (activeLockKey && !lockTransferredToStream) {
       releaseInFlightAnalysisLock(activeLockKey);

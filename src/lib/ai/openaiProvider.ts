@@ -6,7 +6,7 @@ import {
   CompanyProfile,
 } from "@/types";
 import { DocumentAnalysisInput, DocumentAnalysisProvider } from "./types";
-import { extractPdfText } from "@/lib/document/pdfExtractor";
+import { extractPdfText, ExtractedPdfPage } from "@/lib/document/pdfExtractor";
 import { buildTenderAnalysisContext, ChunkedAnalysisContext } from "@/lib/document/chunker";
 import {
   TENDER_ANALYSIS_SYSTEM_PROMPT,
@@ -18,9 +18,9 @@ import {
   evaluateCertificationRequirement,
   evaluateExperienceRequirement,
   evaluateFinancialRequirement,
+  evaluateGeographicalRequirement,
   evaluateIndustryMatch,
   evaluateLegalRequirement,
-  evaluateLocationMatch,
   evaluateTechnicalRequirement,
 } from "@/lib/eligibility";
 import { sanitizeLogError, sanitizeUntrustedText } from "@/lib/security/sanitize";
@@ -53,6 +53,13 @@ export class OpenAITimeoutError extends Error {
   }
 }
 
+export class OpenAICancelledError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "OpenAICancelledError";
+  }
+}
+
 export class OpenAIUpstreamError extends Error {
   constructor(message: string) {
     super(message);
@@ -60,11 +67,77 @@ export class OpenAIUpstreamError extends Error {
   }
 }
 
+function normalizeForMatch(text: string): string {
+  return (text || "").replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+/**
+ * Verifies an AI-provided snippet & page citation strictly against extracted PDF text.
+ * Never treats unverified AI text as a direct PDF quotation.
+ */
+function verifyEvidenceAgainstPdf(
+  pages: ExtractedPdfPage[],
+  rawPage?: number,
+  rawSnippet?: string
+): {
+  sourcePage?: number;
+  sourceSnippet?: string;
+  quoteVerified: boolean;
+} {
+  const validPage =
+    typeof rawPage === "number" &&
+    Number.isInteger(rawPage) &&
+    rawPage >= 1 &&
+    rawPage <= pages.length
+      ? rawPage
+      : undefined;
+
+  const trimmedSnippet = (rawSnippet || "")
+    .trim()
+    .replace(/^["'“”]+|["'“”]+$/g, "")
+    .trim();
+  const normSnippet = normalizeForMatch(trimmedSnippet);
+
+  if (normSnippet.length < 10) {
+    return {
+      sourcePage: validPage,
+      quoteVerified: false,
+    };
+  }
+
+  if (validPage !== undefined) {
+    const citedPageObj = pages.find((p) => p.pageNumber === validPage);
+    if (citedPageObj && normalizeForMatch(citedPageObj.text).includes(normSnippet)) {
+      return {
+        sourcePage: validPage,
+        sourceSnippet: sanitizeUntrustedText(trimmedSnippet, 280),
+        quoteVerified: true,
+      };
+    }
+  }
+
+  const matchedPage = pages.find((p) =>
+    normalizeForMatch(p.text).includes(normSnippet)
+  );
+  if (matchedPage) {
+    return {
+      sourcePage: matchedPage.pageNumber,
+      sourceSnippet: sanitizeUntrustedText(trimmedSnippet, 280),
+      quoteVerified: true,
+    };
+  }
+
+  return {
+    sourcePage: validPage,
+    quoteVerified: false,
+  };
+}
+
 /**
  * Real AI Document Analysis Provider using OpenAI.
  * Executes server-side only. Never touches client code.
  *
- * Stage 1: Extracts factual criteria and citations from PDF text via GPT-4o-mini.
+ * Stage 1: Extracts factual criteria, geographical rules, and verifiable citations.
  * Stage 2: Performs deterministic numerical and conservative comparison against
  *          the company profile using shared eligibility helpers.
  */
@@ -99,7 +172,11 @@ export class OpenAIDocumentAnalysisProvider implements DocumentAnalysisProvider 
 
   async analyzeDocument(input: DocumentAnalysisInput): Promise<TenderDocumentAnalysis> {
     const apiKey = this.getApiKey();
-    const { tenderId, document, profile, metadata, onProgress } = input;
+    const { tenderId, document, profile, metadata, onProgress, abortSignal } = input;
+
+    if (abortSignal?.aborted) {
+      throw new OpenAICancelledError("Document analysis request was cancelled.");
+    }
 
     // 1. PDF Text Extraction
     if (!document.buffer) {
@@ -114,6 +191,10 @@ export class OpenAIDocumentAnalysisProvider implements DocumentAnalysisProvider 
       );
     }
 
+    if (abortSignal?.aborted) {
+      throw new OpenAICancelledError("Document analysis request was cancelled.");
+    }
+
     // 2. Intelligent Context Chunking & Prioritization
     const chunkedContext = buildTenderAnalysisContext(extractedPdf);
     const tenderTitle = (metadata?.tenderTitle as string) || "Public Procurement Tender";
@@ -122,7 +203,6 @@ export class OpenAIDocumentAnalysisProvider implements DocumentAnalysisProvider 
       (metadata?.category as string) ||
       profile?.industry ||
       "General";
-    const tenderLocation = (metadata?.tenderLocation as string) || "";
 
     // 3. Stage 1: OpenAI Structured Extraction
     onProgress?.("analyzing");
@@ -135,7 +215,19 @@ export class OpenAIDocumentAnalysisProvider implements DocumentAnalysisProvider 
     );
 
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+    let timedOut = false;
+    let cancelledByClient = false;
+
+    const timeoutId = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+
+    const onClientAbort = () => {
+      cancelledByClient = true;
+      controller.abort();
+    };
+    abortSignal?.addEventListener("abort", onClientAbort, { once: true });
 
     let rawFacts: ExtractedTenderFacts;
     let totalTokens = 0;
@@ -161,6 +253,7 @@ export class OpenAIDocumentAnalysisProvider implements DocumentAnalysisProvider 
       });
 
       clearTimeout(timeoutId);
+      abortSignal?.removeEventListener("abort", onClientAbort);
 
       if (!response.ok) {
         console.error(
@@ -215,13 +308,21 @@ export class OpenAIDocumentAnalysisProvider implements DocumentAnalysisProvider 
       }
     } catch (apiErr: unknown) {
       clearTimeout(timeoutId);
+      abortSignal?.removeEventListener("abort", onClientAbort);
       if (apiErr instanceof Error && apiErr.name === "AbortError") {
+        if (cancelledByClient || abortSignal?.aborted) {
+          throw new OpenAICancelledError("Document analysis request was cancelled.");
+        }
+        if (timedOut) {
+          throw new OpenAITimeoutError("AI document extraction request timed out.");
+        }
         throw new OpenAITimeoutError("AI document extraction request timed out.");
       }
       if (
         apiErr instanceof OpenAIConfigError ||
         apiErr instanceof OpenAIRateLimitError ||
         apiErr instanceof OpenAITimeoutError ||
+        apiErr instanceof OpenAICancelledError ||
         apiErr instanceof OpenAIUpstreamError
       ) {
         throw apiErr;
@@ -230,7 +331,7 @@ export class OpenAIDocumentAnalysisProvider implements DocumentAnalysisProvider 
       throw new OpenAIUpstreamError("Unable to complete upstream AI request.");
     }
 
-    // Sanitize untrusted LLM string outputs before comparison/persistence
+    // Sanitize untrusted LLM scalar outputs before comparison/persistence
     rawFacts = {
       ...rawFacts,
       tenderTitle: sanitizeUntrustedText(rawFacts.tenderTitle || "", 300),
@@ -246,9 +347,9 @@ export class OpenAIDocumentAnalysisProvider implements DocumentAnalysisProvider 
       profile,
       tenderTitle,
       category,
-      tenderLocation,
       totalTokens,
-      chunkedContext
+      chunkedContext,
+      extractedPdf.pages
     );
 
     // 5. Schema Validation Check
@@ -263,8 +364,8 @@ export class OpenAIDocumentAnalysisProvider implements DocumentAnalysisProvider 
 
   /**
    * Stage 2 Evaluation: Compares factual extraction against company profile.
-   * Performs genuine numerical comparisons via shared helpers and produces
-   * conservative REVIEW / NOT_AVAILABLE statuses when evidence is insufficient.
+   * Performs genuine numerical and geographical comparisons via shared helpers,
+   * preserving verified PDF quotes and page references.
    */
   private evaluateEligibility(
     tenderId: string,
@@ -273,32 +374,43 @@ export class OpenAIDocumentAnalysisProvider implements DocumentAnalysisProvider 
     profile: CompanyProfile | null | undefined,
     fallbackTitle: string,
     tenderCategory: string,
-    tenderLocation: string,
     totalTokens?: number,
-    chunkedContext?: ChunkedAnalysisContext
+    chunkedContext?: ChunkedAnalysisContext,
+    pdfPages: ExtractedPdfPage[] = []
   ): TenderDocumentAnalysis {
     // 1. Evaluate Financial Requirements
     const financialRequirements: ExtractedRequirement[] = (
       facts.financialRequirements || []
     ).map((item, idx) => {
+      const reqText = sanitizeUntrustedText(item.requirement || "", 800);
+      const valText = sanitizeUntrustedText(item.extractedValue || "", 300);
       const outcome = evaluateFinancialRequirement(
         {
-          requirementText: item.requirement,
-          extractedValue: item.extractedValue,
+          requirementText: reqText,
+          extractedValue: valText,
           isAmbiguous: item.isAmbiguous,
           hasConflict: item.hasConflict,
         },
         profile
       );
+      const evidence = verifyEvidenceAgainstPdf(pdfPages, item.page, item.snippet);
       return {
         id: item.id || `fin-${idx + 1}`,
         category: "financial",
-        requirement: item.requirement,
-        extractedValue: item.extractedValue,
+        requirement: reqText,
+        extractedValue: valText,
         companyValue: outcome.companyValue,
         status: outcome.status,
         explanation: outcome.explanation,
-        sourceReference: item.sourceReference || "Financial Eligibility Clause",
+        sourceReference: sanitizeUntrustedText(
+          item.sourceReference || "Financial Eligibility Clause",
+          200
+        ),
+        sourcePage: evidence.sourcePage,
+        sourceSnippet: evidence.sourceSnippet,
+        quoteVerified: evidence.quoteVerified,
+        isAmbiguous: Boolean(item.isAmbiguous),
+        hasConflict: Boolean(item.hasConflict),
       };
     });
 
@@ -306,24 +418,35 @@ export class OpenAIDocumentAnalysisProvider implements DocumentAnalysisProvider 
     const experienceRequirements: ExtractedRequirement[] = (
       facts.experienceRequirements || []
     ).map((item, idx) => {
+      const reqText = sanitizeUntrustedText(item.requirement || "", 800);
+      const valText = sanitizeUntrustedText(item.extractedValue || "", 300);
       const outcome = evaluateExperienceRequirement(
         {
-          requirementText: item.requirement,
-          extractedValue: item.extractedValue,
+          requirementText: reqText,
+          extractedValue: valText,
           isAmbiguous: item.isAmbiguous,
           hasConflict: item.hasConflict,
         },
         profile
       );
+      const evidence = verifyEvidenceAgainstPdf(pdfPages, item.page, item.snippet);
       return {
         id: item.id || `exp-${idx + 1}`,
         category: "experience",
-        requirement: item.requirement,
-        extractedValue: item.extractedValue,
+        requirement: reqText,
+        extractedValue: valText,
         companyValue: outcome.companyValue,
         status: outcome.status,
         explanation: outcome.explanation,
-        sourceReference: item.sourceReference || "Experience Eligibility Clause",
+        sourceReference: sanitizeUntrustedText(
+          item.sourceReference || "Experience Eligibility Clause",
+          200
+        ),
+        sourcePage: evidence.sourcePage,
+        sourceSnippet: evidence.sourceSnippet,
+        quoteVerified: evidence.quoteVerified,
+        isAmbiguous: Boolean(item.isAmbiguous),
+        hasConflict: Boolean(item.hasConflict),
       };
     });
 
@@ -331,25 +454,36 @@ export class OpenAIDocumentAnalysisProvider implements DocumentAnalysisProvider 
     const technicalRequirements: ExtractedRequirement[] = (
       facts.technicalRequirements || []
     ).map((item, idx) => {
+      const reqText = sanitizeUntrustedText(item.requirement || "", 800);
+      const valText = sanitizeUntrustedText(item.extractedValue || "", 300);
       const outcome = evaluateTechnicalRequirement(
         {
-          requirementText: item.requirement,
-          extractedValue: item.extractedValue,
+          requirementText: reqText,
+          extractedValue: valText,
           tenderCategory,
           isAmbiguous: item.isAmbiguous,
           hasConflict: item.hasConflict,
         },
         profile
       );
+      const evidence = verifyEvidenceAgainstPdf(pdfPages, item.page, item.snippet);
       return {
         id: item.id || `tech-${idx + 1}`,
         category: "technical",
-        requirement: item.requirement,
-        extractedValue: item.extractedValue,
+        requirement: reqText,
+        extractedValue: valText,
         companyValue: outcome.companyValue,
         status: outcome.status,
         explanation: outcome.explanation,
-        sourceReference: item.sourceReference || "Technical Schedule",
+        sourceReference: sanitizeUntrustedText(
+          item.sourceReference || "Technical Schedule",
+          200
+        ),
+        sourcePage: evidence.sourcePage,
+        sourceSnippet: evidence.sourceSnippet,
+        quoteVerified: evidence.quoteVerified,
+        isAmbiguous: Boolean(item.isAmbiguous),
+        hasConflict: Boolean(item.hasConflict),
       };
     });
 
@@ -357,24 +491,35 @@ export class OpenAIDocumentAnalysisProvider implements DocumentAnalysisProvider 
     const certificationRequirements: ExtractedRequirement[] = (
       facts.certificationRequirements || []
     ).map((item, idx) => {
+      const reqText = sanitizeUntrustedText(item.requirement || "", 800);
+      const valText = sanitizeUntrustedText(item.extractedValue || "", 300);
       const outcome = evaluateCertificationRequirement(
         {
-          requirementText: item.requirement,
-          extractedValue: item.extractedValue,
+          requirementText: reqText,
+          extractedValue: valText,
           isAmbiguous: item.isAmbiguous,
           hasConflict: item.hasConflict,
         },
         profile
       );
+      const evidence = verifyEvidenceAgainstPdf(pdfPages, item.page, item.snippet);
       return {
         id: item.id || `cert-${idx + 1}`,
         category: "certification",
-        requirement: item.requirement,
-        extractedValue: item.extractedValue,
+        requirement: reqText,
+        extractedValue: valText,
         companyValue: outcome.companyValue,
         status: outcome.status,
         explanation: outcome.explanation,
-        sourceReference: item.sourceReference || "Statutory Certificates",
+        sourceReference: sanitizeUntrustedText(
+          item.sourceReference || "Statutory Certificates",
+          200
+        ),
+        sourcePage: evidence.sourcePage,
+        sourceSnippet: evidence.sourceSnippet,
+        quoteVerified: evidence.quoteVerified,
+        isAmbiguous: Boolean(item.isAmbiguous),
+        hasConflict: Boolean(item.hasConflict),
       };
     });
 
@@ -382,24 +527,79 @@ export class OpenAIDocumentAnalysisProvider implements DocumentAnalysisProvider 
     const legalRegistrationRequirements: ExtractedRequirement[] = (
       facts.legalRequirements || []
     ).map((item, idx) => {
+      const reqText = sanitizeUntrustedText(item.requirement || "", 800);
+      const valText = sanitizeUntrustedText(item.extractedValue || "", 300);
       const outcome = evaluateLegalRequirement(
         {
-          requirementText: item.requirement,
-          extractedValue: item.extractedValue,
+          requirementText: reqText,
+          extractedValue: valText,
           isAmbiguous: item.isAmbiguous,
           hasConflict: item.hasConflict,
         },
         profile
       );
+      const evidence = verifyEvidenceAgainstPdf(pdfPages, item.page, item.snippet);
       return {
         id: item.id || `leg-${idx + 1}`,
         category: "legal",
-        requirement: item.requirement,
-        extractedValue: item.extractedValue,
+        requirement: reqText,
+        extractedValue: valText,
         companyValue: outcome.companyValue,
         status: outcome.status,
         explanation: outcome.explanation,
-        sourceReference: item.sourceReference || "Instructions to Bidders (ITB)",
+        sourceReference: sanitizeUntrustedText(
+          item.sourceReference || "Instructions to Bidders (ITB)",
+          200
+        ),
+        sourcePage: evidence.sourcePage,
+        sourceSnippet: evidence.sourceSnippet,
+        quoteVerified: evidence.quoteVerified,
+        isAmbiguous: Boolean(item.isAmbiguous),
+        hasConflict: Boolean(item.hasConflict),
+      };
+    });
+
+    // 6. Evaluate Geographical & Local-Office Restrictions extracted from the uploaded PDF
+    const geographicalRequirements: ExtractedRequirement[] = (
+      facts.geographicalRequirements || []
+    ).map((item, idx) => {
+      const reqText = sanitizeUntrustedText(item.requirement || "", 800);
+      const valText = sanitizeUntrustedText(item.extractedValue || "", 300);
+      const outcome = evaluateGeographicalRequirement(
+        {
+          eligibleStates: item.eligibleStates,
+          eligibleRegions: item.eligibleRegions,
+          districtRestrictions: item.districtRestrictions,
+          localOfficeRequired: item.localOfficeRequired,
+          registeredOfficeRequirement: item.registeredOfficeRequirement,
+          branchOfficeRequirement: item.branchOfficeRequirement,
+          localPresenceRequirement: item.localPresenceRequirement,
+          exclusions: item.exclusions,
+          requirementText: reqText,
+          extractedValue: valText,
+          isAmbiguous: item.isAmbiguous,
+          hasConflict: item.hasConflict,
+        },
+        profile
+      );
+      const evidence = verifyEvidenceAgainstPdf(pdfPages, item.page, item.snippet);
+      return {
+        id: item.id || `geo-${idx + 1}`,
+        category: "geographical",
+        requirement: reqText,
+        extractedValue: valText,
+        companyValue: outcome.companyValue,
+        status: outcome.status,
+        explanation: outcome.explanation,
+        sourceReference: sanitizeUntrustedText(
+          item.sourceReference || "Geographical / Office Clause",
+          200
+        ),
+        sourcePage: evidence.sourcePage,
+        sourceSnippet: evidence.sourceSnippet,
+        quoteVerified: evidence.quoteVerified,
+        isAmbiguous: Boolean(item.isAmbiguous),
+        hasConflict: Boolean(item.hasConflict),
       };
     });
 
@@ -410,6 +610,7 @@ export class OpenAIDocumentAnalysisProvider implements DocumentAnalysisProvider 
       ...technicalRequirements,
       ...certificationRequirements,
       ...legalRegistrationRequirements,
+      ...geographicalRequirements,
     ];
 
     const matchedCount = allExtracted.filter((r) => r.status === "matched").length;
@@ -427,7 +628,17 @@ export class OpenAIDocumentAnalysisProvider implements DocumentAnalysisProvider 
         /\b(?:year|yrs?|tenure)\b/i.test(r.requirement)
       ) || experienceRequirements[0];
     const industryEval = evaluateIndustryMatch(tenderCategory, profile);
-    const locationEval = evaluateLocationMatch(tenderLocation, profile);
+
+    const aggregateGeoStatus: CriterionStatus =
+      geographicalRequirements.length === 0
+        ? "not_available"
+        : geographicalRequirements.some((g) => g.status === "not_matched")
+        ? "not_matched"
+        : geographicalRequirements.some((g) => g.status === "review")
+        ? "review"
+        : geographicalRequirements.every((g) => g.status === "matched")
+        ? "matched"
+        : "not_available";
 
     const aggregateCertStatus: CriterionStatus =
       certificationRequirements.length === 0
@@ -442,38 +653,38 @@ export class OpenAIDocumentAnalysisProvider implements DocumentAnalysisProvider 
         ? "review"
         : "not_available";
 
-    // Build Side-by-Side Comparison
+    // Build Side-by-Side Comparison strictly from extracted PDF findings
     const sideBySideComparison: ComparisonItem[] = [
       {
         id: "comp-turnover",
         requirementName: "Annual Turnover",
         tenderRequires:
-          turnoverSummaryReq?.extractedValue || "Refer to document",
+          turnoverSummaryReq?.extractedValue || "Not specified in uploaded PDF",
         yourProfile: profile?.annualTurnover || "Not provided",
         status: turnoverSummaryReq?.status || "not_available",
         sourceReference:
-          turnoverSummaryReq?.sourceReference || "Financial Criteria",
+          turnoverSummaryReq?.sourceReference || "Uploaded PDF Financial Criteria",
       },
       {
         id: "comp-experience",
         requirementName: "Experience Tenure",
         tenderRequires:
-          experienceSummaryReq?.extractedValue || "Refer to document",
+          experienceSummaryReq?.extractedValue || "Not specified in uploaded PDF",
         yourProfile: profile?.yearsInBusiness || "Not provided",
         status: experienceSummaryReq?.status || "not_available",
         sourceReference:
-          experienceSummaryReq?.sourceReference || "Experience Criteria",
+          experienceSummaryReq?.sourceReference || "Uploaded PDF Experience Criteria",
       },
       {
         id: "comp-domain",
         requirementName: "Industry Scope",
         tenderRequires:
-          tenderCategory && tenderCategory !== "General"
-            ? `${tenderCategory}${facts.issuingAuthority ? ` (${facts.issuingAuthority})` : ""}`
-            : facts.issuingAuthority || "Public Sector Procurement",
+          facts.issuingAuthority
+            ? `${tenderCategory} (${facts.issuingAuthority})`
+            : tenderCategory || "Not specified",
         yourProfile: profile?.industry || "Not provided",
         status: industryEval.status,
-        sourceReference: "Tender Overview",
+        sourceReference: "Extracted Issuing Authority / Scope",
       },
       {
         id: "comp-certs",
@@ -483,7 +694,7 @@ export class OpenAIDocumentAnalysisProvider implements DocumentAnalysisProvider 
             .slice(0, 2)
             .map((c) => c.extractedValue)
             .filter(Boolean)
-            .join(", ") || "Refer to document",
+            .join(", ") || "Not specified in uploaded PDF",
         yourProfile: profile?.certifications?.slice(0, 2).join(", ") || "None declared",
         status: aggregateCertStatus,
         sourceReference:
@@ -491,14 +702,22 @@ export class OpenAIDocumentAnalysisProvider implements DocumentAnalysisProvider 
       },
       {
         id: "comp-location",
-        requirementName: "Operating Location",
-        tenderRequires: tenderLocation || "Refer to tender document",
+        requirementName: "Geographical / Local Office",
+        tenderRequires:
+          geographicalRequirements.length > 0
+            ? geographicalRequirements
+                .slice(0, 2)
+                .map((g) => g.extractedValue || g.requirement)
+                .join("; ")
+            : "No geographical restriction specified in uploaded PDF",
         yourProfile:
           profile?.operatingStates?.join(", ") ||
           profile?.businessLocation ||
           "Not provided",
-        status: locationEval.status,
-        sourceReference: "Schedule of Requirements",
+        status: aggregateGeoStatus,
+        sourceReference:
+          geographicalRequirements[0]?.sourceReference ||
+          "Uploaded PDF (No geo restriction extracted)",
       },
     ];
 
@@ -537,6 +756,7 @@ export class OpenAIDocumentAnalysisProvider implements DocumentAnalysisProvider 
       technicalRequirements,
       certificationRequirements,
       legalRegistrationRequirements,
+      geographicalRequirements,
       requiredDocuments: facts.requiredDocuments || [],
       importantDates: facts.importantDates || {
         publishedDate: "Refer to document",

@@ -635,7 +635,120 @@ export function evaluateTurnoverRequirement(
 }
 
 /**
- * Shared evaluator for any financial clause (turnover vs non-turnover metrics).
+ * Shared evaluator for explicit scalar financial metrics (net worth or working capital).
+ * Never substitutes annual turnover for net worth or working capital.
+ */
+function evaluateScalarFinancialMetric(
+  params: {
+    metricLabel: string;
+    declaredCrores?: number;
+    requirementText: string;
+    extractedValue?: string;
+    isAmbiguous?: boolean;
+    hasConflict?: boolean;
+  }
+): ComparisonOutcome {
+  const {
+    metricLabel,
+    declaredCrores,
+    requirementText,
+    extractedValue = "",
+    isAmbiguous,
+    hasConflict,
+  } = params;
+
+  if (typeof declaredCrores !== "number" || !Number.isFinite(declaredCrores)) {
+    return {
+      status: "not_available",
+      companyValue: "Not captured in profile",
+      explanation: `Your company profile does not record ${metricLabel}. Add it to your profile or verify against audited balance sheets and CA certificates.`,
+    };
+  }
+
+  const companyValue = `${metricLabel}: ${
+    declaredCrores < 0
+      ? `-₹${Math.abs(Number(declaredCrores.toFixed(2)))} Crore`
+      : formatCrores(declaredCrores)
+  }`;
+
+  const primaryParse = extractedValue
+    ? parseMonetaryAmountsCrores(extractedValue)
+    : null;
+  const fullParse = parseMonetaryAmountsCrores(requirementText);
+  const parsedAmounts =
+    primaryParse && primaryParse.amountsCrores.length > 0
+      ? primaryParse.amountsCrores
+      : fullParse.amountsCrores;
+
+  if (hasConflict || isAmbiguous || primaryParse?.hasUnsupportedCurrency || fullParse.hasUnsupportedCurrency || fullParse.hasRelativeThreshold) {
+    return {
+      status: "review",
+      companyValue,
+      explanation: `Your declared ${metricLabel} (${companyValue}) must be verified manually against conditional, conflicting, or non-INR/relative tender requirements.`,
+    };
+  }
+
+  if (parsedAmounts.length > 0) {
+    const lenient = Math.min(...parsedAmounts);
+    const strictest = Math.max(...parsedAmounts);
+    const reqFormatted =
+      lenient === strictest
+        ? formatCrores(strictest)
+        : `${formatCrores(lenient)}–${formatCrores(strictest)}`;
+
+    if (declaredCrores >= strictest) {
+      return {
+        status: "matched",
+        companyValue,
+        extractedNumericSummary: reqFormatted,
+        explanation: `Your declared ${metricLabel} (${formatCrores(
+          declaredCrores
+        )}) meets or exceeds the extracted requirement (${reqFormatted}). Keep UDIN CA certification ready.`,
+      };
+    }
+
+    if (declaredCrores < lenient) {
+      return {
+        status: "not_matched",
+        companyValue,
+        extractedNumericSummary: reqFormatted,
+        explanation: `Your declared ${metricLabel} (${companyValue}) is below the extracted threshold (${reqFormatted}).`,
+      };
+    }
+
+    return {
+      status: "review",
+      companyValue,
+      extractedNumericSummary: reqFormatted,
+      explanation: `Your declared ${metricLabel} (${companyValue}) falls between stated tender tiers (${reqFormatted}). Confirm exact audited balance sheet figures.`,
+    };
+  }
+
+  const combinedLower = `${extractedValue} ${requirementText}`.toLowerCase();
+  if (/\bpositive\b/i.test(combinedLower)) {
+    if (declaredCrores > 0) {
+      return {
+        status: "matched",
+        companyValue,
+        explanation: `Your declared ${metricLabel} (${companyValue}) demonstrates positive financial standing. Keep UDIN CA certification ready.`,
+      };
+    }
+    return {
+      status: "not_matched",
+      companyValue,
+      explanation: `Your declared ${metricLabel} (${companyValue}) does not satisfy a positive ${metricLabel} requirement.`,
+    };
+  }
+
+  return {
+    status: "review",
+    companyValue,
+    explanation: `Declared ${metricLabel} (${companyValue}) is recorded, but the tender clause does not state an unambiguous numeric threshold. Verify against audited CA certificates.`,
+  };
+}
+
+/**
+ * Shared evaluator for any financial clause (turnover vs net worth vs working capital vs other metrics).
  */
 export function evaluateFinancialRequirement(
   params: {
@@ -652,6 +765,28 @@ export function evaluateFinancialRequirement(
   const turnoverMentioned = isTurnoverRequirement(combined);
 
   if (!turnoverMentioned && nonTurnoverMetric) {
+    if (nonTurnoverMetric === "net worth") {
+      return evaluateScalarFinancialMetric({
+        metricLabel: "Net worth",
+        declaredCrores: profile?.netWorthCrores,
+        requirementText: params.requirementText,
+        extractedValue: params.extractedValue,
+        isAmbiguous: params.isAmbiguous,
+        hasConflict: params.hasConflict,
+      });
+    }
+
+    if (nonTurnoverMetric === "working capital / liquidity") {
+      return evaluateScalarFinancialMetric({
+        metricLabel: "Working capital",
+        declaredCrores: profile?.workingCapitalCrores,
+        requirementText: params.requirementText,
+        extractedValue: params.extractedValue,
+        isAmbiguous: params.isAmbiguous,
+        hasConflict: params.hasConflict,
+      });
+    }
+
     const companyValue = profile?.annualTurnover
       ? "Not captured in profile (turnover only)"
       : "Not provided in profile";
@@ -978,11 +1113,23 @@ export function evaluateExperienceRequirement(
         };
       }
 
-      // If project value >= strictest and count (if any) is verified, still check if Govt/PSU or "similar" proof is required
+      const govtPsuAligned =
+        !parsed.requiresGovtOrPsu || profile?.hasGovtOrPsuExperience === true;
+
+      if (parsed.requiresGovtOrPsu && profile?.hasGovtOrPsuExperience === false) {
+        return {
+          status: "not_matched",
+          companyValue: `Largest project: ${formatCrores(projectVal)} (No Govt/PSU history declared)`,
+          extractedNumericSummary: formattedWorkVal,
+          explanation: `Tender requires prior Central/State Govt or PSU work orders, whereas your profile indicates no Govt/PSU client project history.`,
+        };
+      }
+
+      // If project value >= strictest, count is verified, tenure not ambiguous, and Govt/PSU requirement is satisfied
       if (
         projectVal >= maxWorkVal &&
         tenureOutcome?.status !== "review" &&
-        !parsed.requiresGovtOrPsu &&
+        govtPsuAligned &&
         (parsed.requiredProjectCount === null ||
           parsed.requiredProjectCount <= 1 ||
           (typeof projectCount === "number" &&
@@ -990,11 +1137,17 @@ export function evaluateExperienceRequirement(
       ) {
         return {
           status: "matched",
-          companyValue: `Largest project: ${formatCrores(projectVal)}`,
+          companyValue: `${
+            parsed.requiresGovtOrPsu ? "Govt/PSU track record; " : ""
+          }Largest project: ${formatCrores(projectVal)}${
+            typeof projectCount === "number" ? ` (${projectCount} projects)` : ""
+          }`,
           extractedNumericSummary: formattedWorkVal,
           explanation: `Declared project value (${formatCrores(
             projectVal
-          )}) meets the required threshold (${formattedWorkVal}). Keep client completion certificates ready.`,
+          )})${
+            parsed.requiresGovtOrPsu ? " and Govt/PSU client history" : ""
+          } meet the required threshold (${formattedWorkVal}). Keep signed client completion certificates ready.`,
         };
       }
 
@@ -1024,10 +1177,11 @@ export function evaluateExperienceRequirement(
     }
 
     // Qualitative similar-work requirement (no rupee threshold)
+    const expNotes = profile?.relevantProjectExperience?.trim();
     return {
       status: expText ? "review" : "not_available",
       companyValue: expText
-        ? `${expText} tenure (completion certificates unverified)`
+        ? `${expText} tenure${expNotes ? ` (${expNotes.slice(0, 60)})` : " (completion certificates unverified)"}`
         : "Not provided in profile",
       explanation:
         "Tender requires specific past project completion certificates of similar nature. Business tenure alone is not sufficient evidence—verify signed work completion certificates.",
@@ -1241,8 +1395,31 @@ function matchSingleCertificationClause(
     return { result: "not_matched", matchedNames: [] };
   }
 
-  // 4. Fallback normalized substring match for any custom certification name
+  // 4. Recognized specialized accreditation codes & normalized custom matches
+  const specializedTags = [
+    "stqc",
+    "cdsco",
+    "dgca",
+    "ibr",
+    "mnre",
+    "arai",
+    "nabl",
+    "epfo",
+    "esic",
+    "griha",
+    "ce ",
+    "bis",
+  ];
   const normalizedClause = clauseText.toLowerCase().trim();
+  for (const tag of specializedTags) {
+    if (normalizedClause.includes(tag)) {
+      const heldTag = declaredCerts.find((c) => c.toLowerCase().includes(tag));
+      if (heldTag) {
+        return { result: "matched", matchedNames: [heldTag] };
+      }
+    }
+  }
+
   const directHit = declaredCerts.find(
     (c) =>
       normalizedClause.includes(c.toLowerCase()) ||
@@ -1252,7 +1429,7 @@ function matchSingleCertificationClause(
     return { result: "matched", matchedNames: [directHit] };
   }
 
-  // Specialized/niche statutory licenses (CDSCO, STQC, DGCA, IBR, MNRE, ARAI, NABL, etc.) aren't in profile form
+  // Specialized/niche statutory licenses (CDSCO, STQC, DGCA, IBR, MNRE, ARAI, NABL, etc.) aren't checked as not_matched if omitted
   return { result: "not_available", matchedNames: [] };
 }
 
@@ -1802,5 +1979,223 @@ export function evaluateLegalRequirement(
     companyValue,
     explanation:
       "Statutory document or undertaking required at bid submission (e.g., notarized affidavit, PAN, EPFO/ESIC, or Power of Attorney); prepare and verify per tender annexures.",
+  };
+}
+
+export interface GeographicalCriterionInput {
+  eligibleStates?: string[];
+  eligibleRegions?: string[];
+  districtRestrictions?: string[];
+  localOfficeRequired?: boolean | null;
+  registeredOfficeRequirement?: string;
+  branchOfficeRequirement?: string;
+  localPresenceRequirement?: string;
+  exclusions?: string[];
+  requirementText: string;
+  extractedValue?: string;
+  isAmbiguous?: boolean;
+  hasConflict?: boolean;
+}
+
+/**
+ * Shared conservative evaluator for geographical, regional, district, and local-office restrictions.
+ * Never assumes eligibility solely from state co-location or tender authority address.
+ */
+export function evaluateGeographicalRequirement(
+  geo: GeographicalCriterionInput,
+  profile: CompanyProfile | null | undefined
+): ComparisonOutcome {
+  const states = (profile?.operatingStates ?? []).map((s) => s.trim()).filter(Boolean);
+  const businessLoc = (profile?.businessLocation || "").trim();
+
+  if (!profile || (states.length === 0 && !businessLoc)) {
+    return {
+      status: "not_available",
+      companyValue: "Operating locations not provided in profile",
+      explanation:
+        "Operating states and headquarters location are missing from your company profile. Add location details to check regional and office restrictions.",
+    };
+  }
+
+  const companyValue = [
+    businessLoc ? `HQ: ${businessLoc}` : "",
+    states.length > 0 ? `Operating: ${states.join(", ")}` : "",
+  ]
+    .filter(Boolean)
+    .join(" | ");
+
+  if (geo.hasConflict || geo.isAmbiguous) {
+    return {
+      status: "review",
+      companyValue,
+      explanation:
+        "Geographical or local-office conditions appear ambiguous or conflicting across clauses. Verify exact jurisdictional eligibility before bidding.",
+    };
+  }
+
+  const normalize = (val: string) => val.trim().toLowerCase();
+  const hqLower = businessLoc.toLowerCase();
+  const hqParts = hqLower
+    .split(/[,\-/]+/)
+    .map((p) => p.trim())
+    .filter((p) => p.length >= 3);
+
+  const locationMatchesProfileHq = (target: string): boolean => {
+    const t = normalize(target);
+    if (!t) return false;
+    return hqLower.includes(t) || hqParts.some((part) => t.includes(part));
+  };
+
+  const locationCoveredByOperatingStates = (target: string): boolean => {
+    const t = normalize(target);
+    if (!t) return false;
+    if (states.some((s) => normalize(s).includes("pan-india"))) {
+      return true;
+    }
+    return (
+      states.some((s) => t.includes(normalize(s)) || normalize(s).includes(t)) ||
+      locationMatchesProfileHq(target)
+    );
+  };
+
+  // 1. Explicit geographical exclusions
+  const exclusions = (geo.exclusions ?? []).map((e) => e.trim()).filter(Boolean);
+  if (exclusions.length > 0) {
+    const hqExcluded = exclusions.some((ex) => locationMatchesProfileHq(ex));
+    const nonPanIndiaStates = states.filter((s) => !normalize(s).includes("pan-india"));
+    const allOperatingExcluded =
+      nonPanIndiaStates.length > 0 &&
+      nonPanIndiaStates.every((s) =>
+        exclusions.some((ex) => normalize(ex).includes(normalize(s)) || normalize(s).includes(normalize(ex)))
+      );
+
+    if (hqExcluded || allOperatingExcluded) {
+      return {
+        status: "not_matched",
+        companyValue,
+        explanation: `Your declared business location (${companyValue}) overlaps an explicit geographical exclusion (${exclusions.join(
+          ", "
+        )}).`,
+      };
+    }
+  }
+
+  const eligibleStates = (geo.eligibleStates ?? []).map((s) => s.trim()).filter(Boolean);
+  const eligibleRegions = (geo.eligibleRegions ?? []).map((r) => r.trim()).filter(Boolean);
+  const districts = (geo.districtRestrictions ?? []).map((d) => d.trim()).filter(Boolean);
+
+  const hasOfficeClause =
+    geo.localOfficeRequired === true ||
+    Boolean(geo.registeredOfficeRequirement?.trim()) ||
+    Boolean(geo.branchOfficeRequirement?.trim()) ||
+    Boolean(geo.localPresenceRequirement?.trim());
+
+  // 2. Local / Registered / Branch office or District restrictions
+  if (hasOfficeClause || districts.length > 0) {
+    const regReq = (geo.registeredOfficeRequirement || "").trim();
+    const officeTargets = [...eligibleStates, ...eligibleRegions, ...districts];
+    const hqOutsideRequiredState =
+      Boolean(regReq) &&
+      eligibleStates.length > 0 &&
+      Boolean(businessLoc) &&
+      !eligibleStates.some((st) => locationMatchesProfileHq(st)) &&
+      !/\bpan-india\b/i.test(eligibleStates.join(" "));
+
+    if (
+      hqOutsideRequiredState &&
+      !/\b(?:branch|subsequent|within\s+\d+|post[- ]award|or\s+operating)\b/i.test(
+        `${regReq} ${geo.requirementText}`
+      )
+    ) {
+      return {
+        status: "not_matched",
+        companyValue,
+        explanation: `Clause restricts registered office eligibility to ${eligibleStates.join(
+          ", "
+        )}, whereas your declared headquarters is ${businessLoc}.`,
+      };
+    }
+
+    if (officeTargets.length > 0 && officeTargets.some((t) => locationMatchesProfileHq(t))) {
+      return {
+        status: "review",
+        companyValue,
+        explanation: `Your headquarters (${businessLoc}) appears within the stated region, but district/local/registered office mandates require documentary address verification (state co-location alone is insufficient).`,
+      };
+    }
+
+    return {
+      status: "review",
+      companyValue,
+      explanation: `Tender specifies local office, branch, or district presence (${
+        regReq ||
+        geo.branchOfficeRequirement ||
+        geo.localPresenceRequirement ||
+        districts.join(", ") ||
+        geo.requirementText
+      }). Verify documentary office compliance or post-award setup terms before bidding.`,
+    };
+  }
+
+  // 3. Pure state or regional scope restrictions (without local office requirement)
+  const regionTargets = [...eligibleStates, ...eligibleRegions];
+  if (regionTargets.length === 0) {
+    return {
+      status: "review",
+      companyValue,
+      explanation:
+        "Geographical clause was extracted without explicit state or district boundaries. Verify jurisdictional eligibility directly against the RFP.",
+    };
+  }
+
+  const allPanIndia = regionTargets.every((r) => /\bpan-india|all\s+india|national\b/i.test(r));
+  if (allPanIndia) {
+    const reuse = evaluateLocationMatch("Pan-India", profile);
+    return {
+      status: reuse.status,
+      companyValue,
+      explanation: `Pan-India eligibility aligns with your declared operating regions (${states.join(", ") || businessLoc}).`,
+    };
+  }
+
+  // When tender restricts bidders strictly to specific states, general "Pan-India" flag alone needs confirmation
+  // unless an explicit state matches operatingStates or headquarters.
+  const explicitStateMatch = regionTargets.some((target) => {
+    const tNorm = normalize(target);
+    return (
+      states.some(
+        (s) =>
+          !normalize(s).includes("pan-india") &&
+          (tNorm.includes(normalize(s)) || normalize(s).includes(tNorm))
+      ) || locationMatchesProfileHq(target)
+    );
+  });
+
+  if (explicitStateMatch) {
+    return {
+      status: "matched",
+      companyValue,
+      explanation: `Tender's eligible geography (${regionTargets.join(
+        ", "
+      )}) overlaps your explicitly declared operating jurisdictions (${companyValue}).`,
+    };
+  }
+
+  if (states.some((s) => normalize(s).includes("pan-india")) || regionTargets.some(locationCoveredByOperatingStates)) {
+    return {
+      status: "review",
+      companyValue,
+      explanation: `Tender scope specifies ${regionTargets.join(
+        ", "
+      )}. Although your profile selects Pan-India, verify whether outside-state registration or local operations are permitted.`,
+    };
+  }
+
+  return {
+    status: "not_matched",
+    companyValue,
+    explanation: `Eligible geography (${regionTargets.join(
+      ", "
+    )}) does not match your declared operating locations (${companyValue}).`,
   };
 }

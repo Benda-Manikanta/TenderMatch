@@ -137,6 +137,16 @@ export function validateDocumentAnalysis(data: unknown): AnalysisValidationResul
     }
   }
 
+  if (obj.geographicalRequirements !== undefined) {
+    if (!Array.isArray(obj.geographicalRequirements)) {
+      errors.push('Requirement category "geographicalRequirements" must be an array when provided.');
+    } else {
+      (obj.geographicalRequirements as unknown[]).forEach((item, idx) => {
+        validateExtractedRequirement(item, "geographicalRequirements", idx, errors);
+      });
+    }
+  }
+
   // Required Documents
   if (!Array.isArray(obj.requiredDocuments)) {
     errors.push("requiredDocuments must be an array.");

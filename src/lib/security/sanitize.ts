@@ -255,6 +255,36 @@ export function validateAndSanitizeCompanyProfile(
     );
   }
 
+  const relevantProjectExperience = sanitizeStringField(
+    raw.relevantProjectExperience,
+    1000
+  );
+  if (relevantProjectExperience) {
+    sanitized.relevantProjectExperience = relevantProjectExperience;
+  }
+
+  if (typeof raw.hasGovtOrPsuExperience === "boolean") {
+    sanitized.hasGovtOrPsuExperience = raw.hasGovtOrPsuExperience;
+  }
+
+  if (
+    typeof raw.netWorthCrores === "number" &&
+    Number.isFinite(raw.netWorthCrores) &&
+    raw.netWorthCrores >= -1_000_000 &&
+    raw.netWorthCrores <= 1_000_000
+  ) {
+    sanitized.netWorthCrores = raw.netWorthCrores;
+  }
+
+  if (
+    typeof raw.workingCapitalCrores === "number" &&
+    Number.isFinite(raw.workingCapitalCrores) &&
+    raw.workingCapitalCrores >= 0 &&
+    raw.workingCapitalCrores <= 1_000_000
+  ) {
+    sanitized.workingCapitalCrores = raw.workingCapitalCrores;
+  }
+
   return { ok: true, profile: sanitized };
 }
 

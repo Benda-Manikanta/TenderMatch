@@ -50,6 +50,25 @@ export interface ExtractedRiskFlag {
   sourceReference: string;
 }
 
+export interface ExtractedGeographicalFact {
+  id: string;
+  eligibleStates: string[];
+  eligibleRegions: string[];
+  districtRestrictions: string[];
+  localOfficeRequired: boolean | null;
+  registeredOfficeRequirement?: string;
+  branchOfficeRequirement?: string;
+  localPresenceRequirement?: string;
+  exclusions: string[];
+  requirement: string;
+  extractedValue: string;
+  page?: number;
+  snippet?: string;
+  sourceReference: string;
+  isAmbiguous?: boolean;
+  hasConflict?: boolean;
+}
+
 export interface ExtractedTenderFacts {
   tenderTitle: string;
   issuingAuthority: string;
@@ -59,6 +78,7 @@ export interface ExtractedTenderFacts {
   technicalRequirements: ExtractedFactItem[];
   certificationRequirements: ExtractedFactItem[];
   legalRequirements: ExtractedFactItem[];
+  geographicalRequirements?: ExtractedGeographicalFact[];
   requiredDocuments: ExtractedRequiredDoc[];
   importantDates: ExtractedTenderDates;
   feesAndEMD: ExtractedTenderFeesAndEMD;
@@ -78,19 +98,25 @@ CRITICAL INSTRUCTIONS:
 2. ACCURACY & EVIDENCE:
    - Extract ONLY factual procurement requirements directly stated in the supplied text.
    - For every extracted requirement, cite the EXACT page number (from the "=== Page X ===" headings) and clause number if present (e.g. "Clause 3.2.1, Page 12").
+   - Where possible, include a short verbatim "snippet" copied word-for-word from that page and numeric "page" number so quotes can be verified programmatically.
    - If a clause or page cannot be identified with certainty, write "Document Review Required — Page/Clause not specified".
-   - DO NOT fabricate, invent, or extrapolate page numbers, clauses, or numbers.
+   - DO NOT fabricate, invent, or extrapolate page numbers, clauses, quotes, or numbers.
 
-3. CONFLICTS & AMBIGUITY:
+3. GEOGRAPHICAL & LOCAL PRESENCE RESTRICTIONS:
+   - Extract explicit geographical eligibility limits into "geographicalRequirements": eligible states, eligible regions, district restrictions, registered/branch/local office prerequisites, local service center presence mandates, and geographical exclusions.
+   - Do NOT treat the issuing authority's office address alone as a bidder geographical restriction unless the document requires bidder incorporation, local office, or regional qualification there.
+   - If no geographical or local-office restriction appears in the document, return "geographicalRequirements": [].
+
+4. CONFLICTS & AMBIGUITY:
    - If two sections of the document state conflicting criteria, set hasConflict: true and cite both sections in notes.
    - If a requirement is ambiguous or conditional (e.g., "prior experience may be considered at purchaser's discretion"), set isAmbiguous: true and explain the condition.
 
-4. DISCIPLINE & OBJECTIVITY:
+5. DISCIPLINE & OBJECTIVITY:
    - Separate raw document extraction from business eligibility.
    - DO NOT make assumptions about whether a generic company qualifies.
-   - Focus on concrete quantitative thresholds (turnover min crores, years of tenure, project values, exact ISO numbers, EMD amount).
+   - Focus on concrete quantitative thresholds (turnover min crores, years of tenure, net worth, working capital, project values, exact ISO numbers, EMD amount).
 
-5. STRICT JSON OUTPUT:
+6. STRICT JSON OUTPUT:
    Return ONLY a valid JSON object adhering to the schema below. No conversational preamble, no markdown formatting outside JSON.
 
 JSON SCHEMA EXPECTED:
@@ -141,7 +167,29 @@ JSON SCHEMA EXPECTED:
       "id": "leg-1",
       "requirement": string,
       "extractedValue": string,
+      "page": number (optional),
+      "snippet": string (optional verbatim short quote),
       "sourceReference": string
+    }
+  ],
+  "geographicalRequirements": [
+    {
+      "id": "geo-1",
+      "eligibleStates": [string],
+      "eligibleRegions": [string],
+      "districtRestrictions": [string],
+      "localOfficeRequired": boolean | null,
+      "registeredOfficeRequirement": string (optional),
+      "branchOfficeRequirement": string (optional),
+      "localPresenceRequirement": string (optional),
+      "exclusions": [string],
+      "requirement": string,
+      "extractedValue": string,
+      "page": number (optional),
+      "snippet": string (optional verbatim short quote),
+      "sourceReference": string,
+      "isAmbiguous": boolean (optional),
+      "hasConflict": boolean (optional)
     }
   ],
   "requiredDocuments": [

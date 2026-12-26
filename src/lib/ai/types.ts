@@ -28,6 +28,7 @@ export interface DocumentAnalysisInput {
     [key: string]: unknown;
   };
   onProgress?: (stage: "extracting" | "analyzing") => void;
+  abortSignal?: AbortSignal;
 }
 
 /**
@@ -47,6 +48,17 @@ export interface ProviderInfo {
   mode: "mock" | "openai" | "custom";
   isLiveAI: boolean;
   version?: string;
+}
+
+export type ProviderAvailabilityStatus = "demo" | "live_ready" | "unconfigured";
+
+export interface ProviderStatusInfo {
+  mode: "mock" | "openai";
+  status: ProviderAvailabilityStatus;
+  providerName: string;
+  label: string;
+  description: string;
+  canUseExplicitDemo: boolean;
 }
 
 /**

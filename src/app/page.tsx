@@ -198,10 +198,13 @@ export default function HomePage() {
           <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 mb-8">
             <div>
               <h2 className="text-xs font-bold uppercase tracking-wider text-slate-500">
-                Sample Public Procurement Notices
+                Sample Historical Procurement Notices
               </h2>
               <p className="text-2xl font-bold text-slate-900 mt-1">
-                Active Tender Opportunities in Demo Catalog
+                Demonstration Tenders in Sample Catalog
+              </p>
+              <p className="text-xs text-slate-500 mt-1">
+                Illustrative Indian public-sector records with deadline tracking enabled; past closing dates are clearly flagged.
               </p>
             </div>
             <Link

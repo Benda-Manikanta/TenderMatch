@@ -8,24 +8,34 @@ import {
   calculateProfileCompleteness,
   evaluateAllTenders,
   filterAndSortTenders,
+  getAvailableTenderCategories,
+  getAvailableTenderLocations,
 } from "@/lib/matcher";
+import { getTenderLifecycleInfo, useCurrentDateIso } from "@/lib/tenderLifecycle";
 import { DashboardHeader } from "@/components/DashboardHeader";
 import { SearchBar } from "@/components/SearchBar";
 import { FilterControls } from "@/components/FilterControls";
 import { TenderCard } from "@/components/TenderCard";
-import { SearchX } from "lucide-react";
+import { Archive, SearchX } from "lucide-react";
+
+const AVAILABLE_CATEGORIES = getAvailableTenderCategories(MOCK_TENDERS);
+const AVAILABLE_LOCATIONS = getAvailableTenderLocations(MOCK_TENDERS);
 
 export default function DashboardPage() {
   const profile = useProfile();
+  const currentDateIso = useCurrentDateIso();
 
   // Filters state
   const [searchQuery, setSearchQuery] = useState("");
   const [category, setCategory] = useState("");
   const [location, setLocation] = useState("");
   const [matchStatus, setMatchStatus] = useState("");
+  const [lifecycleStatus, setLifecycleStatus] = useState("all");
   const [scoreRange, setScoreRange] = useState("all");
   const [worthReviewingOnly, setWorthReviewingOnly] = useState(false);
-  const [sortBy, setSortBy] = useState<"best_match" | "closing_soon" | "highest_value" | "lowest_value">("best_match");
+  const [sortBy, setSortBy] = useState<
+    "best_match" | "closing_soon" | "highest_value" | "lowest_value"
+  >("best_match");
 
   const handleLoadSampleProfile = () => {
     saveStoredProfile(DEFAULT_COMPANY_PROFILE);
@@ -36,6 +46,7 @@ export default function DashboardPage() {
     setCategory("");
     setLocation("");
     setMatchStatus("");
+    setLifecycleStatus("all");
     setScoreRange("all");
     setWorthReviewingOnly(false);
     setSortBy("best_match");
@@ -43,12 +54,13 @@ export default function DashboardPage() {
 
   const hasActiveFilters = Boolean(
     searchQuery ||
-    category ||
-    location ||
-    matchStatus ||
-    scoreRange !== "all" ||
-    worthReviewingOnly ||
-    sortBy !== "best_match"
+      category ||
+      location ||
+      matchStatus ||
+      lifecycleStatus !== "all" ||
+      scoreRange !== "all" ||
+      worthReviewingOnly ||
+      sortBy !== "best_match"
   );
 
   // Profile Completeness
@@ -68,9 +80,11 @@ export default function DashboardPage() {
       category,
       location,
       matchStatus,
+      lifecycleStatus,
       scoreRange,
       worthReviewingOnly,
       sortBy,
+      referenceDate: currentDateIso ?? undefined,
     });
   }, [
     tendersWithAnalysis,
@@ -78,10 +92,19 @@ export default function DashboardPage() {
     category,
     location,
     matchStatus,
+    lifecycleStatus,
     scoreRange,
     worthReviewingOnly,
     sortBy,
+    currentDateIso,
   ]);
+
+  const activeCatalogCount = useMemo(() => {
+    if (!currentDateIso) return MOCK_TENDERS.length;
+    return MOCK_TENDERS.filter(
+      (t) => getTenderLifecycleInfo(t, currentDateIso).isActiveOpportunity
+    ).length;
+  }, [currentDateIso]);
 
   // Aggregate stats across all catalog tenders based on current profile
   const strongMatchesCount = useMemo(
@@ -116,12 +139,31 @@ export default function DashboardPage() {
           onLoadSampleProfile={handleLoadSampleProfile}
         />
 
+        {/* Historical Demo Deadline Banner when catalog contains closed/expired records */}
+        {currentDateIso !== null && activeCatalogCount < MOCK_TENDERS.length && (
+          <div
+            role="note"
+            className="bg-amber-50/80 border border-amber-200 rounded-xl p-4 flex items-start gap-3 text-xs text-amber-950"
+          >
+            <Archive className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+            <div>
+              <p className="font-bold">
+                Historical Demo Catalog Notice ({activeCatalogCount} Active /{" "}
+                {MOCK_TENDERS.length - activeCatalogCount} Closed or Expired)
+              </p>
+              <p className="text-amber-900 mt-0.5 leading-relaxed">
+                Sample procurement notices whose submission closing dates have passed are explicitly labeled <strong>Closed</strong> or <strong>Expired</strong> so they are never mistaken for currently open government tenders. You can inspect them or upload tender PDFs for qualification testing.
+              </p>
+            </div>
+          </div>
+        )}
+
         {/* Search & Filter Controls */}
         <div className="space-y-3">
           <SearchBar
             value={searchQuery}
             onChange={setSearchQuery}
-            placeholder="Search matching opportunities by keyword, authority (e.g. NHAI, RailTel, NIC), or scope..."
+            placeholder="Search opportunities by keyword, authority (e.g. NHAI, RailTel, NIC), or scope..."
           />
 
           <FilterControls
@@ -131,6 +173,8 @@ export default function DashboardPage() {
             onLocationChange={setLocation}
             matchStatus={matchStatus}
             onMatchStatusChange={setMatchStatus}
+            lifecycleStatus={lifecycleStatus}
+            onLifecycleStatusChange={setLifecycleStatus}
             scoreRange={scoreRange}
             onScoreRangeChange={setScoreRange}
             worthReviewingOnly={worthReviewingOnly}
@@ -139,13 +183,16 @@ export default function DashboardPage() {
             onSortByChange={setSortBy}
             onReset={handleResetFilters}
             hasActiveFilters={hasActiveFilters}
+            availableCategories={AVAILABLE_CATEGORIES}
+            availableLocations={AVAILABLE_LOCATIONS}
           />
         </div>
 
         {/* Results Counter & Indicator */}
         <div className="flex items-center justify-between text-xs text-slate-500 px-1">
           <span>
-            Showing <strong className="text-slate-800">{filteredTenders.length}</strong> of {MOCK_TENDERS.length} tenders
+            Showing <strong className="text-slate-800">{filteredTenders.length}</strong> of{" "}
+            {MOCK_TENDERS.length} tenders
             {hasActiveFilters && " (Filtered)"}
           </span>
           <div className="flex items-center gap-3">
@@ -183,10 +230,11 @@ export default function DashboardPage() {
                 No tenders match your current filter criteria
               </h3>
               <p className="text-xs text-slate-500 max-w-sm mx-auto mt-1">
-                Try widening your score range or clearing the category and match status filters.
+                Try widening your deadline status, score range, or clearing category filters.
               </p>
             </div>
             <button
+              type="button"
               onClick={handleResetFilters}
               className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold shadow-sm transition-colors cursor-pointer"
             >

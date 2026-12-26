@@ -1,11 +1,11 @@
 "use client";
 
-import React, { useState, useRef, useEffect } from "react";
+import React, { useState, useRef, useEffect, useId } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useProfile } from "@/lib/storage";
 import { saveStoredAnalysis } from "@/lib/analysisStorage";
-import { ProviderInfo } from "@/lib/ai/types";
+import { ProviderInfo, ProviderStatusInfo } from "@/lib/ai/types";
 import {
   formatFileSize,
   MAX_PDF_FILE_SIZE_MB,
@@ -23,11 +23,15 @@ import {
   Loader2,
   ArrowRight,
   Info,
+  XCircle,
 } from "lucide-react";
+
+const CLIENT_UPLOAD_TIMEOUT_MS = 95000;
 
 interface DocumentUploadSectionProps {
   tenderId: string;
   tenderTitle: string;
+  providerStatus?: ProviderStatusInfo;
 }
 
 type UploadProcessingStage =
@@ -42,17 +46,31 @@ type UploadProcessingStage =
 interface StreamEventPayload {
   stage?: string;
   success?: boolean;
+  code?: string;
+  status?: number;
   analysis?: TenderDocumentAnalysis;
   providerInfo?: ProviderInfo;
   error?: string;
 }
 
+const DEFAULT_PROVIDER_STATUS: ProviderStatusInfo = {
+  mode: "mock",
+  status: "demo",
+  providerName: "MockDocumentAnalysisProvider",
+  label: "Demo Analysis Mode (Mock Provider)",
+  description:
+    "Uploaded PDF readability is validated locally, and structured tender requirements are simulated from demonstration templates.",
+  canUseExplicitDemo: true,
+};
+
 export function DocumentUploadSection({
   tenderId,
   tenderTitle,
+  providerStatus = DEFAULT_PROVIDER_STATUS,
 }: DocumentUploadSectionProps) {
   const router = useRouter();
   const profile = useProfile();
+  const demoToggleId = useId();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const xhrRef = useRef<XMLHttpRequest | null>(null);
   const isSubmittingRef = useRef<boolean>(false);
@@ -63,9 +81,11 @@ export function DocumentUploadSection({
     sizeFormatted: string;
   } | null>(null);
   const [errorMsg, setErrorMsg] = useState<string>("");
+  const [lastErrorCode, setLastErrorCode] = useState<string>("");
   const [isDragging, setIsDragging] = useState<boolean>(false);
   const [stage, setStage] = useState<UploadProcessingStage>("idle");
   const [uploadPercent, setUploadPercent] = useState<number | null>(null);
+  const [explicitDemoOptIn, setExplicitDemoOptIn] = useState<boolean>(false);
 
   const isProcessing =
     stage === "validating" ||
@@ -94,12 +114,14 @@ export function DocumentUploadSection({
     if (isSubmittingRef.current || isProcessing) return;
 
     setErrorMsg("");
+    setLastErrorCode("");
     setStage("validating");
     setUploadPercent(null);
 
     const validation = await validatePdfFileClient(file);
     if (!validation.valid) {
       setErrorMsg(validation.error || "Invalid PDF file.");
+      setLastErrorCode(validation.code || "");
       setSelectedFile(null);
       setSelectedFileObj(null);
       setStage("failed");
@@ -147,6 +169,7 @@ export function DocumentUploadSection({
     setSelectedFile(null);
     setSelectedFileObj(null);
     setErrorMsg("");
+    setLastErrorCode("");
     setStage("idle");
     setUploadPercent(null);
     resetFileInput();
@@ -172,35 +195,59 @@ export function DocumentUploadSection({
     router.push(`/tenders/${tenderId}/analysis?doc=${encodedName}`);
   };
 
-  const failUpload = (message: string) => {
+  const failUpload = (message: string, code = "") => {
     isSubmittingRef.current = false;
+    if (xhrRef.current) {
+      xhrRef.current.onload = null;
+      xhrRef.current.onprogress = null;
+      xhrRef.current.onerror = null;
+      xhrRef.current.ontimeout = null;
+      xhrRef.current.onabort = null;
+      xhrRef.current.upload.onprogress = null;
+      xhrRef.current.upload.onload = null;
+    }
     xhrRef.current = null;
     setStage("failed");
     setUploadPercent(null);
     setErrorMsg(message);
+    setLastErrorCode(code);
   };
 
-  const handleStartAnalysis = async () => {
+  const handleCancelAnalysis = () => {
+    if (!xhrRef.current) return;
+    xhrRef.current.abort();
+  };
+
+  const startAnalysis = async (forceExplicitDemo = false) => {
     if (!selectedFileObj || !selectedFile) return;
     if (isSubmittingRef.current || isProcessing) return;
 
     isSubmittingRef.current = true;
     setErrorMsg("");
+    setLastErrorCode("");
     setStage("validating");
     setUploadPercent(null);
 
-    // Re-verify file signature right before sending
     const preflight = await validatePdfFileClient(selectedFileObj);
     if (!preflight.valid) {
-      failUpload(preflight.error || "Selected file failed PDF validation.");
+      failUpload(
+        preflight.error || "Selected file failed PDF validation.",
+        preflight.code || ""
+      );
       return;
     }
+
+    const useDemoFlag =
+      (forceExplicitDemo || explicitDemoOptIn) && providerStatus.canUseExplicitDemo;
 
     const formData = new FormData();
     formData.append("file", selectedFileObj);
     formData.append("tenderId", tenderId);
     if (profile) {
       formData.append("companyProfile", JSON.stringify(profile));
+    }
+    if (useDemoFlag) {
+      formData.append("demoMode", "true");
     }
     formData.append(
       "metadata",
@@ -233,7 +280,10 @@ export function DocumentUploadSection({
         finishWithAnalysis(event.analysis, selectedFile.name, event.providerInfo);
       } else if (event.stage === "failed") {
         settled = true;
-        failUpload(event.error || "Document analysis failed. Please try again.");
+        failUpload(
+          event.error || "Document analysis failed. Please try again.",
+          event.code || ""
+        );
       }
     };
 
@@ -300,6 +350,7 @@ export function DocumentUploadSection({
       let payload: {
         error?: string;
         message?: string;
+        code?: string;
         analysis?: TenderDocumentAnalysis;
         providerInfo?: ProviderInfo;
       } = {};
@@ -321,32 +372,102 @@ export function DocumentUploadSection({
       failUpload(
         payload.error ||
           payload.message ||
-          `Document upload failed (HTTP ${xhr.status}). Please verify the PDF and try again.`
+          `Document upload failed (HTTP ${xhr.status}). Please verify the PDF and try again.`,
+        payload.code || ""
       );
     };
 
     xhr.onerror = () => {
       if (settled) return;
       settled = true;
-      failUpload("Network error while uploading the document. Check your connection and try again.");
+      failUpload(
+        "Network error while uploading the document. Check your connection and try again."
+      );
     };
 
     xhr.ontimeout = () => {
       if (settled) return;
       settled = true;
-      failUpload("The upload or analysis request timed out. Please try again.");
+      failUpload(
+        "The upload and analysis request exceeded the 95-second timeout budget. Try uploading a smaller PDF or retry.",
+        "CLIENT_TIMEOUT"
+      );
     };
 
     xhr.onabort = () => {
       if (settled) return;
       settled = true;
-      failUpload("Upload was cancelled.");
+      failUpload(
+        "Document upload and analysis was cancelled. You can retry whenever ready.",
+        "REQUEST_CANCELLED"
+      );
     };
 
     xhr.open("POST", "/api/analyze-tender");
     xhr.setRequestHeader("Accept", "application/x-ndjson, application/json");
-    xhr.timeout = 60000;
+    xhr.timeout = CLIENT_UPLOAD_TIMEOUT_MS;
     xhr.send(formData);
+  };
+
+  const renderProviderStatusBanner = () => {
+    const toneMap = {
+      live_ready: {
+        wrap: "bg-emerald-50/70 border-emerald-200 text-emerald-950",
+        dot: "bg-emerald-500",
+        badge: "bg-emerald-100 text-emerald-800 border-emerald-200",
+        badgeText: "Live AI Ready",
+      },
+      demo: {
+        wrap: "bg-amber-50/70 border-amber-200 text-amber-950",
+        dot: "bg-amber-500",
+        badge: "bg-amber-100 text-amber-900 border-amber-200",
+        badgeText: "Demo Mode",
+      },
+      unconfigured: {
+        wrap: "bg-rose-50/70 border-rose-200 text-rose-950",
+        dot: "bg-rose-500",
+        badge: "bg-rose-100 text-rose-800 border-rose-200",
+        badgeText: "AI Unconfigured",
+      },
+    }[providerStatus.status];
+
+    return (
+      <div className={`p-3.5 rounded-xl border text-xs space-y-2.5 ${toneMap.wrap}`}>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 font-bold">
+            <span className={`w-2 h-2 rounded-full shrink-0 ${toneMap.dot}`} />
+            <span>Active Analyzer Mode: {providerStatus.label}</span>
+          </div>
+          <span
+            className={`px-2 py-0.5 rounded text-[10px] font-bold border ${toneMap.badge}`}
+          >
+            {toneMap.badgeText}
+          </span>
+        </div>
+
+        <p className="text-[11px] leading-relaxed opacity-90">
+          {providerStatus.description} Note: Scanned image-only PDFs without embedded selectable text cannot be processed (OCR is not enabled).
+        </p>
+
+        {providerStatus.status === "unconfigured" && providerStatus.canUseExplicitDemo && (
+          <label
+            htmlFor={demoToggleId}
+            className="flex items-start gap-2 pt-1 cursor-pointer select-none text-[11px] font-semibold"
+          >
+            <input
+              id={demoToggleId}
+              type="checkbox"
+              checked={explicitDemoOptIn}
+              onChange={(e) => setExplicitDemoOptIn(e.target.checked)}
+              className="mt-0.5 rounded border-slate-400 text-blue-600 focus:ring-blue-500"
+            />
+            <span>
+              Run explicit demo preview (uses simulated tender templates after verifying PDF text readability instead of failing with HTTP 503).
+            </span>
+          </label>
+        )}
+      </div>
+    );
   };
 
   const renderProgressTracker = () => {
@@ -361,7 +482,7 @@ export function DocumentUploadSection({
             ? `Uploading document (${uploadPercent}%)`
             : "Uploading document",
       },
-      { id: "extracting", label: "Validating PDF structure & extracting text" },
+      { id: "extracting", label: "Validating PDF structure & reading text layer" },
       { id: "analyzing", label: "Analyzing tender requirements" },
       { id: "completed", label: "Analysis completed — preparing results" },
     ];
@@ -380,25 +501,38 @@ export function DocumentUploadSection({
 
     return (
       <div className="p-8 rounded-2xl bg-slate-900 text-white space-y-6">
-        <div className="flex items-center gap-3">
-          {stage === "completed" ? (
-            <CheckCircle2 className="w-6 h-6 text-emerald-400 shrink-0" />
-          ) : (
-            <Loader2 className="w-6 h-6 text-blue-400 animate-spin shrink-0" />
-          )}
-          <div>
-            <h3 className="text-base font-bold text-white">
-              {stage === "validating" && "Validating PDF file..."}
-              {stage === "uploading" &&
-                (uploadPercent !== null
-                  ? `Uploading tender document (${uploadPercent}%)...`
-                  : "Uploading tender document...")}
-              {stage === "extracting" && "Extracting text from PDF..."}
-              {stage === "analyzing" && "Analyzing tender requirements..."}
-              {stage === "completed" && "Analysis completed!"}
-            </h3>
-            <p className="text-xs text-slate-400">{selectedFile?.name}</p>
+        <div className="flex items-start justify-between gap-4">
+          <div className="flex items-center gap-3">
+            {stage === "completed" ? (
+              <CheckCircle2 className="w-6 h-6 text-emerald-400 shrink-0" />
+            ) : (
+              <Loader2 className="w-6 h-6 text-blue-400 animate-spin shrink-0" />
+            )}
+            <div>
+              <h3 className="text-base font-bold text-white">
+                {stage === "validating" && "Validating PDF file..."}
+                {stage === "uploading" &&
+                  (uploadPercent !== null
+                    ? `Uploading tender document (${uploadPercent}%)...`
+                    : "Uploading tender document...")}
+                {stage === "extracting" && "Extracting text from PDF..."}
+                {stage === "analyzing" && "Analyzing tender requirements..."}
+                {stage === "completed" && "Analysis completed!"}
+              </h3>
+              <p className="text-xs text-slate-400">{selectedFile?.name}</p>
+            </div>
           </div>
+
+          {stage !== "completed" && (
+            <button
+              type="button"
+              onClick={handleCancelAnalysis}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 text-xs font-semibold text-slate-200 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400"
+            >
+              <XCircle className="w-3.5 h-3.5" />
+              <span>Cancel</span>
+            </button>
+          )}
         </div>
 
         {/* Genuine byte-level upload progress bar when uploading */}
@@ -461,6 +595,9 @@ export function DocumentUploadSection({
         </div>
       </div>
 
+      {/* Explicit Server Mode Status Banner */}
+      {renderProviderStatusBanner()}
+
       {/* Missing Company Profile Guest Mode Notice */}
       {!profile && (
         <div className="p-3.5 rounded-xl bg-amber-50/80 border border-amber-200 text-xs text-amber-900 flex items-start gap-2.5">
@@ -490,7 +627,16 @@ export function DocumentUploadSection({
               onDragLeave={handleDragLeave}
               onDrop={handleDrop}
               onClick={() => fileInputRef.current?.click()}
-              className={`border-2 border-dashed rounded-2xl p-8 sm:p-10 text-center cursor-pointer transition-all duration-200 ${
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  fileInputRef.current?.click();
+                }
+              }}
+              role="button"
+              tabIndex={0}
+              aria-label="Upload tender PDF file"
+              className={`border-2 border-dashed rounded-2xl p-8 sm:p-10 text-center cursor-pointer transition-all duration-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
                 isDragging
                   ? "border-blue-500 bg-blue-50/70 scale-[1.005]"
                   : "border-slate-300 bg-slate-50/50 hover:bg-slate-50 hover:border-slate-400"
@@ -520,7 +666,7 @@ export function DocumentUploadSection({
               </p>
 
               <div className="flex items-center justify-center gap-4 text-[11px] text-slate-400 mt-4 font-medium">
-                <span>PDF files only</span>
+                <span>Text-based PDF files only</span>
                 <span>•</span>
                 <span>Maximum {MAX_PDF_FILE_SIZE_MB} MB</span>
                 <span>•</span>
@@ -549,12 +695,12 @@ export function DocumentUploadSection({
                 </div>
               </div>
 
-              <div className="flex items-center gap-2.5">
+              <div className="flex items-center gap-2.5 flex-wrap">
                 <button
                   type="button"
                   onClick={handleRemoveFile}
                   disabled={isProcessing}
-                  className="px-3 py-2 text-xs font-semibold rounded-lg border border-slate-300 text-slate-600 hover:text-rose-600 hover:bg-rose-50 hover:border-rose-200 transition-colors flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  className="px-3 py-2 text-xs font-semibold rounded-lg border border-slate-300 text-slate-600 hover:text-rose-600 hover:bg-rose-50 hover:border-rose-200 transition-colors flex items-center gap-1.5 cursor-pointer disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
                   <span>Remove</span>
@@ -562,9 +708,9 @@ export function DocumentUploadSection({
 
                 <button
                   type="button"
-                  onClick={handleStartAnalysis}
+                  onClick={() => void startAnalysis(false)}
                   disabled={isProcessing}
-                  className="px-5 py-2 text-xs font-bold rounded-lg bg-blue-600 hover:bg-blue-700 text-white shadow-sm transition-all flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  className="px-5 py-2 text-xs font-bold rounded-lg bg-blue-600 hover:bg-blue-700 text-white shadow-sm transition-all flex items-center gap-1.5 cursor-pointer disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
                 >
                   <Cpu className="w-3.5 h-3.5" />
                   <span>{stage === "failed" ? "Retry Analysis" : "Analyze Document"}</span>
@@ -578,10 +724,29 @@ export function DocumentUploadSection({
           {errorMsg && (
             <div
               role="alert"
-              className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800 flex items-center gap-2"
+              className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800 space-y-2"
             >
-              <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
-              <span className="font-semibold">{errorMsg}</span>
+              <div className="flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+                <span className="font-semibold">{errorMsg}</span>
+              </div>
+
+              {lastErrorCode === "AI_SERVICE_UNAVAILABLE" &&
+                providerStatus.canUseExplicitDemo &&
+                selectedFileObj && (
+                  <div className="pl-6">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setExplicitDemoOptIn(true);
+                        void startAnalysis(true);
+                      }}
+                      className="px-3.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold shadow-xs transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500"
+                    >
+                      Run Explicit Demo Preview (Mock Data)
+                    </button>
+                  </div>
+                )}
             </div>
           )}
 
@@ -592,7 +757,7 @@ export function DocumentUploadSection({
               <span>Document Processing & Privacy Notice</span>
             </div>
             <p className="text-[11px] text-slate-500 leading-relaxed">
-              When live AI analysis is enabled, document processing is performed by the configured AI provider. Review the provider&apos;s data-handling terms before uploading confidential documents. During prototype mode, demo analysis runs locally with in-memory processing. Uploaded files are not permanently stored.
+              When live AI analysis is enabled, extracted PDF text is sent to the configured AI provider. Review data-handling terms before uploading confidential documents. Uploaded files are processed in memory and not stored on the server.
             </p>
           </div>
         </div>

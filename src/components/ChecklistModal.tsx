@@ -1,10 +1,14 @@
 "use client";
 
-import React, { useMemo } from "react";
+import React, { useId, useMemo } from "react";
 import { useRouter } from "next/navigation";
 import { Tender, TenderDocumentAnalysis } from "@/types";
 import { useProfile } from "@/lib/storage";
-import { useStoredAnalysis } from "@/lib/analysisStorage";
+import {
+  getProfileDisplayLabel,
+  isProfileSnapshotOutdated,
+  useStoredAnalysis,
+} from "@/lib/analysisStorage";
 import {
   ChecklistRequirementStatus,
   generateBidChecklist,
@@ -22,12 +26,15 @@ import {
   RotateCcw,
   FileText,
   Loader2,
+  RefreshCw,
 } from "lucide-react";
 
 interface ChecklistModalProps {
   tender: Tender;
   analysis?: TenderDocumentAnalysis | null;
   analysisSavedAt?: string;
+  analysisProfileFingerprint?: string;
+  analysisProfileSummaryLabel?: string;
   isMockAnalysis?: boolean;
   isOpen: boolean;
   onClose: () => void;
@@ -37,19 +44,18 @@ export function ChecklistModal({
   tender,
   analysis: analysisProp,
   analysisSavedAt,
+  analysisProfileFingerprint,
+  analysisProfileSummaryLabel,
   isMockAnalysis: isMockProp,
   isOpen,
   onClose,
 }: ChecklistModalProps) {
   const router = useRouter();
+  const baseId = useId();
   const profile = useProfile();
 
   // Only consult stored analysis if caller didn't pass an explicit analysis object
-  const storedLoad = useStoredAnalysis(
-    tender.id,
-    null,
-    profile
-  );
+  const storedLoad = useStoredAnalysis(tender.id, null, profile);
 
   const activeAnalysis = useMemo(() => {
     if (analysisProp !== undefined) return analysisProp;
@@ -66,6 +72,23 @@ export function ChecklistModal({
     (storedLoad.status === "found"
       ? storedLoad.isMockAnalysis
       : activeAnalysis?.provenance?.isDemoData ?? false);
+
+  const isProfileOutdated = useMemo(() => {
+    if (analysisProp !== undefined) {
+      return isProfileSnapshotOutdated(analysisProfileFingerprint, profile);
+    }
+    return storedLoad.status === "found" ? storedLoad.isProfileOutdated : false;
+  }, [analysisProp, analysisProfileFingerprint, profile, storedLoad]);
+
+  const historicalProfileLabel = useMemo(() => {
+    if (analysisProp !== undefined) {
+      return analysisProfileSummaryLabel || "Earlier Profile";
+    }
+    if (storedLoad.status === "found") {
+      return storedLoad.record.profileSummaryLabel;
+    }
+    return "Earlier Profile";
+  }, [analysisProp, analysisProfileSummaryLabel, storedLoad]);
 
   const checklist = useMemo(
     () => generateBidChecklist(activeAnalysis, { savedAt: activeSavedAt }),
@@ -156,7 +179,12 @@ export function ChecklistModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-xs p-4 overflow-y-auto">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby={`${baseId}-modal-title`}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-xs p-4 overflow-y-auto"
+    >
       <div className="bg-white w-full max-w-2xl rounded-2xl shadow-2xl border border-slate-200 overflow-hidden my-8">
         {/* Header */}
         <div className="px-6 py-4 bg-slate-900 text-white flex items-center justify-between">
@@ -166,7 +194,10 @@ export function ChecklistModal({
             </div>
             <div>
               <div className="flex items-center gap-2 flex-wrap">
-                <h3 className="text-base font-bold text-white leading-tight">
+                <h3
+                  id={`${baseId}-modal-title`}
+                  className="text-base font-bold text-white leading-tight"
+                >
                   Submission & Compliance Checklist
                 </h3>
                 {activeAnalysis && (
@@ -189,8 +220,9 @@ export function ChecklistModal({
             </div>
           </div>
           <button
+            type="button"
             onClick={onClose}
-            className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
+            className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400"
             aria-label="Close checklist modal"
           >
             <X className="w-5 h-5" />
@@ -206,17 +238,33 @@ export function ChecklistModal({
             </p>
           </div>
         ) : !activeAnalysis ? (
-          /* Missing Analysis State */
+          /* Missing / Expired / Invalid Analysis State */
           <div className="p-6 sm:p-8 space-y-5">
             <div className="p-5 rounded-xl bg-amber-50 border border-amber-200 flex items-start gap-3">
               <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
               <div className="space-y-1.5 text-xs">
                 <h4 className="font-bold text-slate-900 text-sm">
-                  Document Analysis Required First
+                  {storedLoad.status === "expired"
+                    ? "Saved Document Analysis Expired"
+                    : storedLoad.status === "invalid"
+                    ? "Saved Analysis Could Not Be Verified"
+                    : "Document Analysis Required First"}
                 </h4>
                 <p className="text-slate-700 leading-relaxed">
-                  No valid document analysis was found for{" "}
-                  <strong className="text-slate-900">{tender.title}</strong>. Upload and analyze the official tender PDF first so your checklist reflects the tender&apos;s actual submission requirements—generic items are not invented.
+                  {storedLoad.status === "expired" ? (
+                    <>
+                      The earlier analysis for{" "}
+                      <strong className="text-slate-900">
+                        {storedLoad.documentName}
+                      </strong>{" "}
+                      expired. Re-upload and analyze the tender PDF to regenerate its checklist.
+                    </>
+                  ) : (
+                    <>
+                      No valid document analysis was found for{" "}
+                      <strong className="text-slate-900">{tender.title}</strong>. Upload and analyze the official tender PDF first so your checklist reflects the tender&apos;s actual submission requirements—generic items are not invented.
+                    </>
+                  )}
                 </p>
               </div>
             </div>
@@ -225,7 +273,7 @@ export function ChecklistModal({
               <button
                 type="button"
                 onClick={handleGoToUpload}
-                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold shadow-sm transition-colors cursor-pointer"
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold shadow-sm transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
               >
                 <UploadCloud className="w-4 h-4" />
                 <span>Upload & Analyze Tender PDF</span>
@@ -233,7 +281,7 @@ export function ChecklistModal({
               <button
                 type="button"
                 onClick={onClose}
-                className="px-4 py-2 text-xs font-semibold rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-50 transition-colors cursor-pointer"
+                className="px-4 py-2 text-xs font-semibold rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-50 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
               >
                 Close
               </button>
@@ -252,13 +300,13 @@ export function ChecklistModal({
                 </p>
                 {totalItems > 0 && (
                   <div className="flex items-center gap-2 flex-wrap text-[10px] pt-0.5">
-                    <span className="px-1.5 py-0.2 rounded bg-rose-50 text-rose-700 border border-rose-200 font-semibold">
+                    <span className="px-1.5 py-0.5 rounded bg-rose-50 text-rose-700 border border-rose-200 font-semibold">
                       {checklist.counts.mandatory} Mandatory
                     </span>
-                    <span className="px-1.5 py-0.2 rounded bg-blue-50 text-blue-700 border border-blue-200 font-semibold">
+                    <span className="px-1.5 py-0.5 rounded bg-blue-50 text-blue-700 border border-blue-200 font-semibold">
                       {checklist.counts.optional} Optional
                     </span>
-                    <span className="px-1.5 py-0.2 rounded bg-amber-50 text-amber-800 border border-amber-200 font-semibold">
+                    <span className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 font-semibold">
                       {checklist.counts.unclear} Unclear
                     </span>
                   </div>
@@ -283,7 +331,36 @@ export function ChecklistModal({
               </div>
             </div>
 
-            {/* Outdated Checklist Detection Banner */}
+            {/* Profile Change Staleness Banner (DEF-09) */}
+            {isProfileOutdated && (
+              <div
+                role="status"
+                className="mx-6 mt-4 p-3.5 rounded-xl bg-amber-50 border-2 border-amber-300 text-xs text-amber-950 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+              >
+                <div className="flex items-start gap-2.5">
+                  <RefreshCw className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                  <div className="space-y-0.5">
+                    <p className="font-bold">
+                      Company profile changed since this analysis was generated
+                    </p>
+                    <p className="text-[11px] text-amber-900 leading-relaxed">
+                      Underlying analysis used{" "}
+                      <strong>{historicalProfileLabel}</strong>, whereas your active profile is now{" "}
+                      <strong>{getProfileDisplayLabel(profile)}</strong>. Checklist progress is preserved without silently modifying historical findings.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleGoToUpload}
+                  className="shrink-0 px-3 py-1.5 rounded-lg bg-amber-700 hover:bg-amber-800 text-white font-semibold text-[11px] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-600"
+                >
+                  Re-analyze PDF
+                </button>
+              </div>
+            )}
+
+            {/* Outdated Checklist Version Banner (Replaced Document Analysis) */}
             {checklistState.isOutdated && (
               <div className="mx-6 mt-4 p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-950 space-y-2">
                 <div className="flex items-start gap-2">
@@ -322,7 +399,7 @@ export function ChecklistModal({
               </div>
             )}
 
-            {/* Checklist Items */}
+            {/* Checklist Items (Native Accessible Checkboxes) */}
             <div className="p-6 space-y-3 max-h-[60vh] overflow-y-auto">
               {totalItems === 0 ? (
                 <div className="p-6 rounded-xl border border-dashed border-slate-200 bg-slate-50/70 text-center space-y-2 text-xs text-slate-600">
@@ -335,37 +412,36 @@ export function ChecklistModal({
                   </p>
                 </div>
               ) : (
-                checklist.items.map((item) => {
+                checklist.items.map((item, idx) => {
                   const isChecked = checkedIds.includes(item.id);
+                  const checkboxId = `${baseId}-item-${idx}`;
                   return (
-                    <div
+                    <label
                       key={item.id}
-                      onClick={() => handleToggle(item.id)}
-                      className={`p-3.5 rounded-xl border text-xs cursor-pointer transition-all flex items-start gap-3 ${
+                      htmlFor={checkboxId}
+                      className={`p-3.5 rounded-xl border text-xs cursor-pointer transition-all flex items-start gap-3 select-none ${
                         isChecked
                           ? "bg-emerald-50/60 border-emerald-200 text-slate-900"
                           : "bg-white border-slate-200 text-slate-700 hover:bg-slate-50"
                       }`}
                     >
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleToggle(item.id);
-                        }}
-                        className="mt-0.5 text-emerald-600 shrink-0 cursor-pointer"
-                        aria-label={
-                          isChecked
-                            ? `Mark ${item.title} incomplete`
-                            : `Mark ${item.title} complete`
-                        }
+                      <input
+                        id={checkboxId}
+                        type="checkbox"
+                        checked={isChecked}
+                        onChange={() => handleToggle(item.id)}
+                        className="sr-only peer"
+                      />
+                      <span
+                        aria-hidden="true"
+                        className="mt-0.5 text-emerald-600 shrink-0 rounded peer-focus-visible:ring-2 peer-focus-visible:ring-blue-500 peer-focus-visible:ring-offset-2"
                       >
                         {isChecked ? (
                           <CheckSquare className="w-4 h-4 fill-emerald-600 text-white" />
                         ) : (
                           <Square className="w-4 h-4 text-slate-400" />
                         )}
-                      </button>
+                      </span>
                       <div className="flex-1 space-y-1">
                         <div className="flex items-center gap-2 flex-wrap">
                           <span
@@ -391,7 +467,7 @@ export function ChecklistModal({
                           </p>
                         )}
                       </div>
-                    </div>
+                    </label>
                   );
                 })
               )}
@@ -404,7 +480,7 @@ export function ChecklistModal({
                   <button
                     type="button"
                     onClick={() => window.print()}
-                    className="inline-flex items-center gap-1.5 text-xs text-slate-600 hover:text-slate-900 font-medium cursor-pointer"
+                    className="inline-flex items-center gap-1.5 text-xs text-slate-600 hover:text-slate-900 font-medium cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 rounded px-1"
                   >
                     <Printer className="w-3.5 h-3.5" />
                     <span>Print Checklist</span>
@@ -414,7 +490,7 @@ export function ChecklistModal({
                   <button
                     type="button"
                     onClick={handleStartFresh}
-                    className="inline-flex items-center gap-1 text-xs text-slate-500 hover:text-rose-700 font-medium cursor-pointer"
+                    className="inline-flex items-center gap-1 text-xs text-slate-500 hover:text-rose-700 font-medium cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 rounded px-1"
                   >
                     <RotateCcw className="w-3.5 h-3.5" />
                     <span>Reset Checks</span>
@@ -424,7 +500,7 @@ export function ChecklistModal({
               <button
                 type="button"
                 onClick={onClose}
-                className="px-4 py-2 text-xs font-semibold rounded-lg bg-slate-900 hover:bg-slate-800 text-white transition-colors cursor-pointer"
+                className="px-4 py-2 text-xs font-semibold rounded-lg bg-slate-900 hover:bg-slate-800 text-white transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
               >
                 Done
               </button>

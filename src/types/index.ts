@@ -32,6 +32,13 @@ export type MatchStatus =
   | "Needs Review"
   | "Low Match";
 
+export type TenderLifecycleStatus =
+  | "Open"
+  | "Closing Soon"
+  | "Closed"
+  | "Expired"
+  | "Upcoming";
+
 export type CriterionStatus =
   | "matched"
   | "review"
@@ -51,6 +58,10 @@ export interface CompanyProfile {
   companyDescription: string;
   largestProjectValueCrores?: number; // Optional highest completed project value in INR Crores
   completedSimilarProjectsCount?: number; // Optional count of similar completed projects
+  relevantProjectExperience?: string; // Optional narrative description of past executed work orders
+  hasGovtOrPsuExperience?: boolean; // Optional declaration of Govt / PSU client work order history
+  netWorthCrores?: number; // Optional audited Net Worth in INR Crores
+  workingCapitalCrores?: number; // Optional available Working Capital / Solvency in INR Crores
   updatedAt?: string;
 }
 
@@ -66,7 +77,9 @@ export interface Tender {
   closingDate: string; // ISO format or YYYY-MM-DD
   description: string;
   scopeOfWork: string[];
+  /** @deprecated Static seed value only. Always use evaluateEligibility() for runtime scoring. */
   matchPercentage: number;
+  /** @deprecated Static seed value only. Always use evaluateEligibility() for runtime status. */
   matchStatus: MatchStatus;
   requiredExperience: string;
   requiredExperienceYears: number;
@@ -124,6 +137,7 @@ export interface FilterOptions {
   category: string;
   location: string;
   matchStatus: string;
+  lifecycleStatus?: string;
   scoreRange: ScoreRangeFilter | string;
   worthReviewingOnly: boolean;
   sortBy: "best_match" | "closing_soon" | "highest_value" | "lowest_value";
@@ -138,7 +152,8 @@ export type ExtractedRequirementCategory =
   | "experience"
   | "technical"
   | "certification"
-  | "legal";
+  | "legal"
+  | "geographical";
 
 export interface ExtractedRequirement {
   id: string;
@@ -149,6 +164,11 @@ export interface ExtractedRequirement {
   status: CriterionStatus;
   explanation: string;
   sourceReference: string;
+  sourcePage?: number;
+  sourceSnippet?: string;
+  quoteVerified?: boolean;
+  isAmbiguous?: boolean;
+  hasConflict?: boolean;
 }
 
 export interface RequiredDocumentItem {
@@ -232,6 +252,7 @@ export interface TenderDocumentAnalysis {
   technicalRequirements: ExtractedRequirement[];
   certificationRequirements: ExtractedRequirement[];
   legalRegistrationRequirements: ExtractedRequirement[];
+  geographicalRequirements?: ExtractedRequirement[];
   requiredDocuments: RequiredDocumentItem[];
   importantDates: TenderDates;
   feesAndEMD: TenderFeesAndEMD;
