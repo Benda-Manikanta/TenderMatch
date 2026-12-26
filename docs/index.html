@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101827">
+  <meta name="description" content="Explore TenderMatch, an open-source AI-assisted government tender discovery and preliminary eligibility assessment MVP.">
+  <title>TenderMatch — Product Preview</title>
+  <style>
+    :root{color-scheme:light;--navy:#101827;--navy2:#172338;--ink:#182333;--muted:#64748b;--line:#e5eaf1;--paper:#f5f7fb;--white:#fff;--teal:#11b7a4;--blue:#4778e8;--shadow:0 18px 55px rgba(20,35,60,.12)}
+    *{box-sizing:border-box}
+    body{margin:0;background:var(--paper);color:var(--ink);font:15px/1.55 Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+    button,a{font:inherit}
+    .topbar{height:68px;background:var(--navy);color:#fff;display:flex;align-items:center;justify-content:space-between;padding:0 clamp(18px,4vw,56px);border-bottom:1px solid rgba(255,255,255,.08)}
+    .brand{display:flex;align-items:center;gap:12px;font-weight:750;letter-spacing:-.03em;font-size:18px}
+    .brand-mark{display:grid;place-items:center;width:34px;height:34px;border-radius:10px;background:linear-gradient(145deg,#1dd3bc,#4778e8);font-size:16px;font-weight:900;color:#fff}
+    .top-actions{display:flex;align-items:center;gap:12px}
+    .pill{font-size:11px;font-weight:750;letter-spacing:.08em;text-transform:uppercase;border:1px solid rgba(69,220,193,.35);color:#7ce5d4;padding:6px 10px;border-radius:99px}
+    .repo-link{color:#e8edf5;text-decoration:none;font-size:13px;font-weight:650}
+    .repo-link:hover{text-decoration:underline}
+    .shell{max-width:1440px;margin:0 auto;padding:30px clamp(16px,3.5vw,48px) 52px}
+    .intro{display:flex;align-items:flex-end;justify-content:space-between;gap:24px;margin-bottom:24px}
+    .eyebrow{margin:0 0 8px;color:#0b988b;font-size:11px;font-weight:800;letter-spacing:.14em;text-transform:uppercase}
+    h1{margin:0;color:#101b2b;font-size:clamp(27px,4vw,40px);line-height:1.1;letter-spacing:-.045em}
+    .intro p{max-width:690px;margin:12px 0 0;color:var(--muted);font-size:14px}
+    .stats{display:flex;gap:9px;flex-wrap:wrap;justify-content:flex-end}
+    .stat{background:#fff;border:1px solid var(--line);border-radius:10px;padding:9px 12px;min-width:104px}
+    .stat strong{display:block;font-size:17px;line-height:1.2;color:#15253b}
+    .stat span{display:block;margin-top:3px;color:var(--muted);font-size:10px;text-transform:uppercase;letter-spacing:.07em}
+    .workspace{display:grid;grid-template-columns:230px minmax(0,1fr);gap:18px;align-items:start}
+    .sidebar{background:var(--navy);color:#dce5f2;border-radius:16px;padding:18px 12px;box-shadow:var(--shadow);position:sticky;top:18px}
+    .side-label{padding:4px 10px 11px;color:#8191aa;font-size:10px;font-weight:800;letter-spacing:.13em;text-transform:uppercase}
+    .nav-btn{width:100%;border:0;background:transparent;color:#bdc9d9;text-align:left;padding:11px 12px;border-radius:9px;display:flex;align-items:center;gap:11px;cursor:pointer;font-size:13px;font-weight:600;transition:.18s}
+    .nav-btn:hover{background:rgba(255,255,255,.07);color:#fff}
+    .nav-btn[aria-current="page"]{background:linear-gradient(100deg,rgba(17,183,164,.23),rgba(71,120,232,.18));color:#fff;box-shadow:inset 2px 0 #27d2bb}
+    .nav-icon{width:22px;height:22px;border-radius:6px;background:rgba(255,255,255,.08);display:grid;place-items:center;font-size:12px}
+    .side-note{margin:22px 8px 4px;padding:12px;border-radius:10px;background:rgba(255,255,255,.055);color:#9eacc0;font-size:11px}
+    .side-note strong{display:block;color:#e5edf7;font-size:12px;margin-bottom:4px}
+    .stage{min-width:0}
+    .stage-head{display:flex;align-items:center;justify-content:space-between;gap:14px;margin:2px 2px 13px}
+    .stage-head h2{margin:0;font-size:17px;letter-spacing:-.02em}
+    .stage-head p{margin:3px 0 0;color:var(--muted);font-size:12px}
+    .view-controls{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+    .control{border:1px solid var(--line);background:#fff;color:#43536b;border-radius:8px;padding:8px 11px;font-size:11px;font-weight:700;cursor:pointer}
+    .control:hover{border-color:#93a5bd;color:#16253b}
+    .control.primary{background:#152238;color:#fff;border-color:#152238}
+    .frame{overflow:hidden;background:#fff;border:1px solid #dfe5ed;border-radius:15px;box-shadow:var(--shadow)}
+    .frame-bar{height:43px;padding:0 15px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;background:#fbfcfe}
+    .window-dots{display:flex;gap:5px}.window-dots i{width:7px;height:7px;border-radius:50%;background:#d6dde7}
+    .frame-label{font-size:10px;color:#7a8798;font-weight:650;letter-spacing:.06em;text-transform:uppercase}
+    .image-wrap{padding:12px;background:#eef2f7;min-height:280px;display:grid;place-items:center}
+    .preview-image{display:block;width:100%;height:auto;max-height:740px;object-fit:contain;object-position:top center;background:#fff;border:1px solid #e1e7ef;border-radius:6px;cursor:zoom-in}
+    .frame-footer{padding:13px 16px;display:flex;justify-content:space-between;align-items:center;gap:12px;border-top:1px solid var(--line);background:#fff}
+    .caption{color:#69778a;font-size:11px}
+    .image-actions{display:flex;gap:7px}
+    .notice{margin-top:17px;border:1px solid #dbe7f4;background:#f1f7ff;border-radius:12px;padding:13px 15px;color:#53677f;font-size:12px}
+    .notice strong{color:#203954}
+    .bottom{display:flex;justify-content:space-between;gap:18px;align-items:center;margin-top:23px;padding-top:18px;border-top:1px solid var(--line);color:#7c8999;font-size:11px}
+    .bottom a{color:#3a65bb;text-decoration:none;font-weight:700}
+    .mobile-select{display:none}
+    dialog{width:min(96vw,1500px);max-width:none;max-height:94vh;border:0;border-radius:14px;padding:10px;background:#101827;box-shadow:0 25px 100px #0008}
+    dialog::backdrop{background:#0b1220dd}
+    dialog img{display:block;width:100%;max-height:84vh;object-fit:contain}
+    .dialog-bar{display:flex;justify-content:space-between;align-items:center;color:#fff;padding:2px 3px 9px;font-size:12px}
+    .dialog-close{border:1px solid #526176;background:#1d2a3f;color:#fff;border-radius:7px;padding:6px 10px;cursor:pointer}
+    @media(max-width:900px){.intro{display:block}.stats{justify-content:flex-start;margin-top:18px}.workspace{grid-template-columns:190px minmax(0,1fr)}.sidebar{padding:14px 9px}}
+    @media(max-width:650px){.topbar{height:60px}.pill{display:none}.shell{padding-top:22px}.workspace{grid-template-columns:1fr}.sidebar{position:static;padding:10px;display:flex;gap:6px;overflow-x:auto;align-items:center}.side-label,.side-note{display:none}.nav-btn{width:auto;white-space:nowrap;padding:9px 10px;font-size:11px}.nav-icon{display:none}.stage-head{align-items:flex-start;flex-direction:column}.stage-head h2{font-size:16px}.image-wrap{padding:6px;min-height:180px}.preview-image{max-height:none}.frame-footer{align-items:flex-start;flex-direction:column}.bottom{align-items:flex-start;flex-direction:column}.stats{display:grid;grid-template-columns:repeat(3,1fr)}.stat{min-width:0;padding:8px}.stat strong{font-size:15px}.stat span{font-size:9px}}
+    @media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important;transition:none!important}}
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="brand-mark">T</span><span>TenderMatch</span></div>
+    <div class="top-actions"><span class="pill">Static product preview</span><a class="repo-link" href="https://github.com/Benda-Manikanta/TenderMatch" target="_blank" rel="noopener">View source on GitHub ↗</a></div>
+  </header>
+  <main class="shell">
+    <section class="intro">
+      <div>
+        <p class="eyebrow">Open-source project · Product walkthrough</p>
+        <h1>See the tender workflow<br>from profile to pre-check.</h1>
+        <p>Explore real screenshots of TenderMatch, an AI-assisted government tender discovery and preliminary eligibility assessment MVP. Choose a screen from the left to browse the product preview.</p>
+      </div>
+      <div class="stats" aria-label="Project summary">
+        <div class="stat"><strong>12</strong><span>Demo tenders</span></div>
+        <div class="stat"><strong>100 pt</strong><span>Match rubric</span></div>
+        <div class="stat"><strong>2-stage</strong><span>Assessment</span></div>
+      </div>
+    </section>
+    <section class="workspace" aria-label="TenderMatch screen preview">
+      <nav class="sidebar" aria-label="Preview navigation">
+        <div class="side-label">Explore screens</div>
+        <button class="nav-btn" data-screen="landing" aria-current="page"><span class="nav-icon">⌂</span>Overview</button>
+        <button class="nav-btn" data-screen="dashboard"><span class="nav-icon">▦</span>Dashboard</button>
+        <button class="nav-btn" data-screen="profile"><span class="nav-icon">◎</span>Company profile</button>
+        <button class="nav-btn" data-screen="directory"><span class="nav-icon">☷</span>Tender directory</button>
+        <button class="nav-btn" data-screen="details"><span class="nav-icon">▤</span>Tender details</button>
+        <button class="nav-btn" data-screen="upload"><span class="nav-icon">⇧</span>PDF analyzer</button>
+        <div class="side-note"><strong>Demo data only</strong>All images are captured from the application running locally in Demo Mode.</div>
+      </nav>
+      <div class="stage">
+        <div class="stage-head">
+          <div><h2 id="screen-title">Product overview</h2><p id="screen-description">A quick look at the TenderMatch experience.</p></div>
+          <div class="view-controls">
+            <button class="control" id="previous">← Previous</button>
+            <button class="control primary" id="next">Next screen →</button>
+          </div>
+        </div>
+        <div class="frame">
+          <div class="frame-bar"><div class="window-dots"><i></i><i></i><i></i></div><span class="frame-label" id="frame-label">Landing page · Desktop capture</span><span style="width:31px"></span></div>
+          <div class="image-wrap"><img class="preview-image" id="preview-image" src="screenshots/landing-page.png" alt="TenderMatch landing page screenshot" loading="eager"></div>
+          <div class="frame-footer">
+            <span class="caption" id="image-caption">Introduction to the product and its three-step workflow.</span>
+            <div class="image-actions"><button class="control" id="mobile-view" hidden>View mobile capture</button><button class="control" id="enlarge">Enlarge screenshot ↗</button></div>
+          </div>
+        </div>
+        <div class="notice"><strong>Preview limitation:</strong> This GitHub Pages site is a static, interactive showcase of the real UI screenshots. Forms, tender matching, PDF uploads and live AI analysis are not running here. To use those features, clone the repository and run the Next.js application locally in Demo Mode or configure your own API key.</div>
+      </div>
+    </section>
+    <footer class="bottom"><span>MIT-licensed open-source MVP · TenderMatch</span><span><a href="https://github.com/Benda-Manikanta/TenderMatch" target="_blank" rel="noopener">Explore code, setup instructions and contribution guide on GitHub ↗</a></span></footer>
+  </main>
+  <dialog id="lightbox" aria-label="Expanded screenshot">
+    <div class="dialog-bar"><span id="dialog-title">TenderMatch screenshot</span><button class="dialog-close" id="close-dialog">Close ✕</button></div>
+    <img id="large-image" src="screenshots/landing-page.png" alt="">
+  </dialog>
+  <script>
+    const screens = [
+      {id:"landing",title:"Product overview",description:"A quick look at the TenderMatch experience.",label:"Landing page · Desktop capture",image:"screenshots/landing-page.png",alt:"TenderMatch landing page",caption:"Introduction to the product and its three-step workflow."},
+      {id:"dashboard",title:"Matching dashboard",description:"See opportunity summaries, profile completeness and match tiers.",label:"Dashboard · Desktop capture",image:"screenshots/dashboard.png",alt:"TenderMatch dashboard showing summary cards and tender matches",caption:"Dashboard with profile context, match summaries, tender filters and ranked opportunities.",mobile:"screenshots/dashboard-mobile.png"},
+      {id:"profile",title:"Company profile",description:"Company details and credentials form the basis for preliminary eligibility checks.",label:"Company profile · Desktop capture",image:"screenshots/company-profile.png",alt:"TenderMatch company profile form",caption:"Company profile with financial, experience and certification information."},
+      {id:"directory",title:"Tender directory",description:"Browse the demonstration tender catalogue and explore search and filtering.",label:"Tender directory · Desktop capture",image:"screenshots/tender-directory.png",alt:"TenderMatch tender directory",caption:"Demonstration tender records with lifecycle labels, match scores and filters."},
+      {id:"details",title:"Tender details & eligibility",description:"Review the profile match breakdown and bid-readiness information.",label:"Tender details · Desktop capture",image:"screenshots/tender-details.png",alt:"TenderMatch tender details and eligibility assessment",caption:"Tender summary with a criterion-by-criterion preliminary match breakdown."},
+      {id:"upload",title:"PDF upload interface",description:"The upload screen prepares a tender PDF for document analysis.",label:"PDF analyzer · Demo Mode capture",image:"screenshots/document-upload.png",alt:"TenderMatch PDF document upload interface in Demo Mode",caption:"PDF upload interface. The completed post-upload analysis screen is not included in this screenshot set."}
+    ];
+    let current = 0;
+    const $ = (id) => document.getElementById(id);
+    const image = $("preview-image");
+    function render(index){
+      current = (index + screens.length) % screens.length;
+      const item = screens[current];
+      $("screen-title").textContent = item.title;
+      $("screen-description").textContent = item.description;
+      $("frame-label").textContent = item.label;
+      $("image-caption").textContent = item.caption;
+      image.src = item.image;
+      image.alt = item.alt;
+      document.querySelectorAll(".nav-btn").forEach(btn => {
+        if(btn.dataset.screen === item.id){btn.setAttribute("aria-current","page");}
+        else{btn.removeAttribute("aria-current");}
+      });
+      $("mobile-view").hidden = !item.mobile;
+      $("mobile-view").textContent = "View mobile capture";
+      $("mobile-view").dataset.mode = "desktop";
+      $("previous").disabled = current === 0;
+      $("previous").style.opacity = current === 0 ? ".45" : "1";
+      $("next").disabled = current === screens.length - 1;
+      $("next").style.opacity = current === screens.length - 1 ? ".45" : "1";
+    }
+    document.querySelectorAll(".nav-btn").forEach(btn => btn.addEventListener("click",()=>render(screens.findIndex(s=>s.id===btn.dataset.screen))));
+    $("previous").addEventListener("click",()=>render(current-1));
+    $("next").addEventListener("click",()=>render(current+1));
+    $("mobile-view").addEventListener("click",()=>{
+      const item=screens[current]; if(!item.mobile)return;
+      const mobile=$("mobile-view").dataset.mode==="mobile";
+      image.src=mobile?item.image:item.mobile;
+      image.alt=mobile?item.alt:item.alt+" in mobile viewport";
+      $("frame-label").textContent=mobile?item.label:"Dashboard · Mobile capture (375 × 812)";
+      $("mobile-view").dataset.mode=mobile?"desktop":"mobile";
+      $("mobile-view").textContent=mobile?"View mobile capture":"View desktop capture";
+    });
+    $("enlarge").addEventListener("click",()=>{
+      $("dialog-title").textContent=$("frame-label").textContent;
+      $("large-image").src=image.src;
+      $("large-image").alt=image.alt;
+      $("lightbox").showModal();
+    });
+    $("close-dialog").addEventListener("click",()=>$("lightbox").close());
+    $("lightbox").addEventListener("click",e=>{if(e.target===$("lightbox"))$("lightbox").close();});
+    document.addEventListener("keydown",e=>{
+      if($("lightbox").open)return;
+      if(e.key==="ArrowRight")render(current+1);
+      if(e.key==="ArrowLeft")render(current-1);
+    });
+  </script>
+</body>
+</html>
