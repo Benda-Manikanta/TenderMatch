@@ -1,9 +1,16 @@
 import { CompanyProfile, TenderDocumentAnalysis } from "@/types";
 
+export type AnalysisProgressStage =
+  | "validating"
+  | "extracting"
+  | "analyzing"
+  | "completed"
+  | "failed";
+
 /**
  * Input structure passed to any DocumentAnalysisProvider implementation.
  * Encapsulates the uploaded document representation, target tender metadata,
- * and the company profile for comparative eligibility evaluation.
+ * and the optional company profile for comparative eligibility evaluation.
  */
 export interface DocumentAnalysisInput {
   tenderId: string;
@@ -13,13 +20,15 @@ export interface DocumentAnalysisInput {
     mimeType: string;
     buffer?: Buffer | ArrayBuffer;
   };
-  profile: CompanyProfile;
+  profile: CompanyProfile | null;
   metadata?: {
     tenderTitle?: string;
     category?: string;
     tenderValue?: string;
     [key: string]: unknown;
   };
+  onProgress?: (stage: "extracting" | "analyzing") => void;
+  abortSignal?: AbortSignal;
 }
 
 /**
@@ -39,6 +48,17 @@ export interface ProviderInfo {
   mode: "mock" | "openai" | "custom";
   isLiveAI: boolean;
   version?: string;
+}
+
+export type ProviderAvailabilityStatus = "demo" | "live_ready" | "unconfigured";
+
+export interface ProviderStatusInfo {
+  mode: "mock" | "openai";
+  status: ProviderAvailabilityStatus;
+  providerName: string;
+  label: string;
+  description: string;
+  canUseExplicitDemo: boolean;
 }
 
 /**

@@ -15,14 +15,17 @@ export class DocumentAnalysisValidationError extends Error {
 
 /**
  * High-level orchestration service for tender document analysis.
- * 1. Resolves the configured analysis provider.
+ * 1. Resolves the configured analysis provider (or explicit demo opt-in when unconfigured).
  * 2. Executes document extraction and requirement comparison.
  * 3. Enforces strict schema validation against the returned output.
  */
 export async function runDocumentAnalysis(
-  input: DocumentAnalysisInput
+  input: DocumentAnalysisInput,
+  options?: { explicitDemoMode?: boolean }
 ): Promise<TenderDocumentAnalysis> {
-  const provider = getDocumentAnalysisProvider();
+  const provider = getDocumentAnalysisProvider({
+    explicitDemoMode: options?.explicitDemoMode,
+  });
 
   // Execute provider analysis
   const rawAnalysis = await provider.analyzeDocument(input);

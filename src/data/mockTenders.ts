@@ -141,7 +141,7 @@ export const MOCK_TENDERS: Tender[] = [
       "Hazardous area confined space safety compliance and specialized scaffolding",
     ],
     matchPercentage: 58,
-    matchStatus: "Potential Match",
+    matchStatus: "Needs Review",
     requiredExperience: "Minimum 4 years in hydrocarbon or chemical process plant mechanical maintenance",
     requiredExperienceYears: 4,
     requiredTurnover: "Minimum annual turnover of ₹2.00 Crore in any of last 3 financial years",

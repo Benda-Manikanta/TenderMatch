@@ -1,51 +1,218 @@
 import {
   CompanyProfile,
+  FilterOptions,
   MatchAnalysis,
   MatchCriterionBreakdown,
   MatchStatus,
   ProfileCompleteness,
   MissingProfileField,
   Tender,
-  TurnoverRange,
-  ExperienceRange,
 } from "@/types";
+import {
+  evaluateCertificationSet,
+  evaluateExperienceRequirement,
+  evaluateIndustryMatch,
+  evaluateLocationMatch,
+  evaluateTurnoverRequirement,
+} from "@/lib/eligibility";
+import {
+  getTenderLifecycleInfo,
+  matchesLifecycleFilter,
+} from "@/lib/tenderLifecycle";
 
-// Helper to estimate numeric turnover value in Crores from dropdown range
-function getTurnoverEstCrores(turnover: TurnoverRange): number {
-  switch (turnover) {
-    case "Under ₹50 Lakhs":
-      return 0.3;
-    case "₹50 Lakhs - ₹1 Crore":
-      return 0.8;
-    case "₹1 Crore - ₹5 Crore":
-      return 3.0;
-    case "₹5 Crore - ₹15 Crore":
-      return 10.0;
-    case "₹15 Crore - ₹50 Crore":
-      return 30.0;
-    case "Above ₹50 Crore":
-      return 75.0;
+/**
+ * Canonical classification mapping from 0-100 score to MatchStatus.
+ * - Strong Match: 80-100
+ * - Potential Match: 60-79
+ * - Needs Review: 50-59
+ * - Low Match: Below 50
+ */
+export function classifyMatchScore(score: number): MatchStatus {
+  if (score >= 80) return "Strong Match";
+  if (score >= 60) return "Potential Match";
+  if (score >= 50) return "Needs Review";
+  return "Low Match";
+}
+
+export interface EvaluatedTender {
+  tender: Tender;
+  analysis: MatchAnalysis;
+  score: number;
+  status: MatchStatus;
+}
+
+export function evaluateAllTenders(
+  tenders: Tender[],
+  profile: CompanyProfile | null
+): EvaluatedTender[] {
+  return tenders.map((tender) => {
+    const analysis = evaluateEligibility(tender, profile);
+    return {
+      tender,
+      analysis,
+      score: analysis.score,
+      status: analysis.status,
+    };
+  });
+}
+
+export function matchesScoreRange(score: number, scoreRange: string): boolean {
+  switch (scoreRange) {
+    case "80_100":
+      return score >= 80 && score <= 100;
+    case "60_79":
+      return score >= 60 && score <= 79;
+    case "50_59":
+      return score >= 50 && score <= 59;
+    case "below_50":
+      return score < 50;
+    case "all":
+    case "":
     default:
-      return 2.0;
+      return true;
   }
 }
 
-// Helper to estimate business experience in years from range
-function getExperienceEstYears(exp: ExperienceRange): number {
-  switch (exp) {
-    case "Less than 1 year":
-      return 0.5;
-    case "1 - 3 years":
-      return 2.0;
-    case "3 - 5 years":
-      return 4.0;
-    case "5 - 10 years":
-      return 7.0;
-    case "More than 10 years":
-      return 12.0;
-    default:
-      return 3.0;
+export function getAvailableTenderCategories(tenders: Tender[]): string[] {
+  return Array.from(new Set(tenders.map((t) => t.category).filter(Boolean))).sort();
+}
+
+const KNOWN_INDIAN_REGIONS = [
+  "Pan-India",
+  "New Delhi",
+  "Delhi NCR",
+  "Maharashtra",
+  "Karnataka",
+  "Gujarat",
+  "Haryana",
+  "Tamil Nadu",
+  "Telangana",
+  "Uttar Pradesh",
+  "West Bengal",
+  "Rajasthan",
+  "Madhya Pradesh",
+];
+
+/**
+ * Derives filterable location options dynamically from the active tender list so
+ * every tender can be located without relying on incomplete hardcoded lists.
+ */
+export function getAvailableTenderLocations(tenders: Tender[]): string[] {
+  const options = new Set<string>();
+
+  for (const tender of tenders) {
+    const loc = (tender.location || "").trim();
+    if (!loc) continue;
+
+    const lower = loc.toLowerCase();
+    let matchedKnown = false;
+    for (const region of KNOWN_INDIAN_REGIONS) {
+      if (lower.includes(region.toLowerCase())) {
+        options.add(region);
+        matchedKnown = true;
+      }
+    }
+
+    if (!matchedKnown) {
+      options.add(loc);
+    }
   }
+
+  return Array.from(options).sort((a, b) => a.localeCompare(b));
+}
+
+export function filterAndSortTenders(
+  items: EvaluatedTender[],
+  filters: Partial<FilterOptions> & { referenceDate?: Date | string }
+): EvaluatedTender[] {
+  const {
+    searchQuery = "",
+    category = "",
+    location = "",
+    matchStatus = "",
+    lifecycleStatus = "all",
+    scoreRange = "all",
+    worthReviewingOnly = false,
+    sortBy = "best_match",
+    referenceDate,
+  } = filters;
+
+  const trimmedQuery = searchQuery.trim().toLowerCase();
+  const filterLoc = location.toLowerCase();
+
+  return items
+    .filter(({ tender, analysis, score, status }) => {
+      if (trimmedQuery) {
+        const matchTitle = tender.title.toLowerCase().includes(trimmedQuery);
+        const matchOrg = tender.organization.toLowerCase().includes(trimmedQuery);
+        const matchDesc = tender.description.toLowerCase().includes(trimmedQuery);
+        const matchRef = tender.tenderNumber.toLowerCase().includes(trimmedQuery);
+        if (!matchTitle && !matchOrg && !matchDesc && !matchRef) return false;
+      }
+
+      if (category && tender.category !== category) {
+        return false;
+      }
+
+      if (filterLoc) {
+        const tenderLoc = tender.location.toLowerCase();
+        if (!tenderLoc.includes(filterLoc) && !filterLoc.includes(tenderLoc)) {
+          return false;
+        }
+      }
+
+      if (matchStatus && status !== matchStatus) {
+        return false;
+      }
+
+      if (lifecycleStatus && lifecycleStatus !== "all") {
+        const info = getTenderLifecycleInfo(tender, referenceDate);
+        if (!matchesLifecycleFilter(info, lifecycleStatus)) {
+          return false;
+        }
+      }
+
+      if (!matchesScoreRange(score, scoreRange)) {
+        return false;
+      }
+
+      if (worthReviewingOnly && !analysis.worthReviewing) {
+        return false;
+      }
+
+      return true;
+    })
+    .sort((a, b) => {
+      if (sortBy === "best_match") {
+        if (b.score !== a.score) {
+          return b.score - a.score;
+        }
+        return (
+          new Date(a.tender.closingDate).getTime() -
+          new Date(b.tender.closingDate).getTime()
+        );
+      }
+      if (sortBy === "closing_soon") {
+        const infoA = getTenderLifecycleInfo(a.tender, referenceDate);
+        const infoB = getTenderLifecycleInfo(b.tender, referenceDate);
+        if (infoA.isPastDeadline !== infoB.isPastDeadline) {
+          return infoA.isPastDeadline ? 1 : -1;
+        }
+        const timeA = new Date(a.tender.closingDate).getTime();
+        const timeB = new Date(b.tender.closingDate).getTime();
+        if (infoA.isPastDeadline && infoB.isPastDeadline) {
+          return timeB - timeA;
+        }
+        return timeA - timeB;
+      }
+      if (sortBy === "highest_value") {
+        return b.tender.estimatedValue - a.tender.estimatedValue;
+      }
+      if (sortBy === "lowest_value") {
+        return a.tender.estimatedValue - b.tender.estimatedValue;
+      }
+      return 0;
+    });
 }
 
 // Check Profile Completeness
@@ -117,85 +284,80 @@ export function evaluateEligibility(
 ): MatchAnalysis {
   // 1. BASELINE FALLBACK IF NO PROFILE CONFIGURED
   if (!profile) {
-    const defaultScore = tender.matchPercentage;
-    const defaultStatus: MatchStatus =
-      defaultScore >= 80
-        ? "Strong Match"
-        : defaultScore >= 60
-        ? "Potential Match"
-        : defaultScore >= 50
-        ? "Needs Review"
-        : "Low Match";
+    const baselineCriteria: MatchCriterionBreakdown[] = [
+      {
+        id: "industry",
+        name: "Industry & Category",
+        status: "not_available",
+        score: 12,
+        maxScore: 25,
+        explanation: "Industry not configured in company profile.",
+        requirementValue: `Tender Category: ${tender.category}`,
+      },
+      {
+        id: "turnover",
+        name: "Annual Turnover",
+        status: "not_available",
+        score: 10,
+        maxScore: 20,
+        explanation: "Turnover information not available in company profile.",
+        requirementValue: tender.requiredTurnover,
+      },
+      {
+        id: "experience",
+        name: "Experience & Track Record",
+        status: "not_available",
+        score: 8,
+        maxScore: 15,
+        explanation: "Experience information not available in profile.",
+        requirementValue: tender.requiredExperience,
+      },
+      {
+        id: "location",
+        name: "Location / Jurisdiction",
+        status: "review",
+        score: 5,
+        maxScore: 10,
+        explanation: "Location requires verification against tender jurisdiction.",
+        requirementValue: tender.location,
+      },
+      {
+        id: "services",
+        name: "Services & Scope Match",
+        status: "not_available",
+        score: 7,
+        maxScore: 15,
+        explanation: "No services or products listed in company profile.",
+        requirementValue: tender.scopeOfWork.slice(0, 2).join("; "),
+      },
+      {
+        id: "certifications",
+        name: "Required Certifications",
+        status: "not_available",
+        score: 5,
+        maxScore: 10,
+        explanation: "No government certifications declared in company profile.",
+        requirementValue: tender.requiredCertifications.join(", "),
+      },
+      {
+        id: "employees",
+        name: "Team Size & Capacity",
+        status: "not_available",
+        score: 3,
+        maxScore: 5,
+        explanation: "Team size not declared in profile.",
+        requirementValue: "Operational capacity verification",
+      },
+    ];
+
+    const defaultScore = baselineCriteria.reduce((sum, c) => sum + c.score, 0);
+    const defaultStatus = classifyMatchScore(defaultScore);
 
     return {
       score: defaultScore,
       status: defaultStatus,
-      summary: `Standard public-sector criteria for ${tender.organization}. Set up your company profile to see transparent criteria matching.`,
-      criteria: [
-        {
-          id: "industry",
-          name: "Industry & Category",
-          status: "not_available",
-          score: 12,
-          maxScore: 25,
-          explanation: "Industry not configured in company profile.",
-          requirementValue: `Tender Category: ${tender.category}`,
-        },
-        {
-          id: "turnover",
-          name: "Annual Turnover",
-          status: "not_available",
-          score: 10,
-          maxScore: 20,
-          explanation: "Turnover information not available in company profile.",
-          requirementValue: tender.requiredTurnover,
-        },
-        {
-          id: "experience",
-          name: "Experience & Track Record",
-          status: "not_available",
-          score: 8,
-          maxScore: 15,
-          explanation: "Experience information not available in profile.",
-          requirementValue: tender.requiredExperience,
-        },
-        {
-          id: "location",
-          name: "Location / Jurisdiction",
-          status: "review",
-          score: 5,
-          maxScore: 10,
-          explanation: "Location requires verification against tender jurisdiction.",
-          requirementValue: tender.location,
-        },
-        {
-          id: "services",
-          name: "Services & Scope Match",
-          status: "not_available",
-          score: 7,
-          maxScore: 15,
-          explanation: "No services or products listed in company profile.",
-          requirementValue: tender.scopeOfWork.slice(0, 2).join("; "),
-        },
-        {
-          id: "certifications",
-          name: "Required Certifications",
-          status: "not_available",
-          score: 5,
-          maxScore: 10,
-          explanation: "No government certifications declared in company profile.",
-          requirementValue: tender.requiredCertifications.join(", "),
-        },
-        {
-          id: "employees",
-          name: "Team Size & Capacity",
-          status: "not_available",
-          score: 3,
-          maxScore: 5,
-          explanation: "Team size not declared in profile.",
-          requirementValue: "Operational capacity verification",
-        },
-      ],
+      summary: `No company profile configured yet; showing ${defaultScore}/100 (${defaultStatus}) baseline pending profile setup for ${tender.organization}.`,
+      criteria: baselineCriteria,
       whyMatches: [
         "Open to all incorporated Indian commercial entities",
         tender.emdAmount.includes("Exempted")
@@ -217,11 +379,11 @@ export function evaluateEligibility(
         `Verify required submission portal: ${tender.submissionPortal}`,
       ],
       whyWorthReviewing: [
-        `High-value opportunity: ${tender.estimatedValueFormatted}`,
+        `Opportunity value: ${tender.estimatedValueFormatted}`,
         `Issuing authority: ${tender.organization}`,
       ],
       potentialConcerns: [
-        "Profile not completed yet; scores reflect generic baseline estimates.",
+        "Profile not completed yet; scores reflect neutral baseline pending profile setup.",
       ],
     };
   }
@@ -238,33 +400,24 @@ export function evaluateEligibility(
   const potentialConcerns: string[] = [];
 
   // CRITERION 1: Industry / Category Relevance (Max 25 pts)
-  const isDirectIndustryMatch = profile.industry === tender.category;
-  const isRelatedIndustry =
-    (profile.industry === "IT & Software" && ["Security", "Logistics", "Consulting"].includes(tender.category)) ||
-    (profile.industry === "Engineering" && ["Construction", "Mechanical", "Electrical"].includes(tender.category)) ||
-    (profile.industry === "Electrical" && ["Engineering", "Mechanical"].includes(tender.category)) ||
-    (profile.industry === "Logistics" && ["Consulting", "Security"].includes(tender.category));
-
+  const industryMatch = evaluateIndustryMatch(tender.category, profile);
+  const isDirectIndustryMatch = industryMatch.relation === "direct";
   let industryScore = 0;
-  let industryStatus: "matched" | "review" | "not_matched" | "not_available" = "not_matched";
-  let industryExplanation = "";
 
-  if (isDirectIndustryMatch) {
+  if (industryMatch.status === "matched") {
     industryScore = 25;
-    industryStatus = "matched";
-    industryExplanation = `Your company operates in ${profile.industry} and this tender specifically requires ${tender.category} services.`;
     whyMatches.push("Industry matches primary tender scope");
     whyWorthReviewing.push(`Direct industry alignment with ${tender.category}`);
-  } else if (isRelatedIndustry) {
+  } else if (industryMatch.status === "review") {
     industryScore = 14;
-    industryStatus = "review";
-    industryExplanation = `Your company operates in ${profile.industry}, which is adjacent to tender domain (${tender.category}); verify whether past project credentials qualify for technical bid.`;
     needsReview.push(`Adjacent domain (${profile.industry} vs ${tender.category}); verify credentials`);
     potentialConcerns.push(`Tender requires ${tender.category} credentials; check if ${profile.industry} past contracts are accepted`);
+  } else if (industryMatch.status === "not_available") {
+    industryScore = 0;
+    needsReview.push("Primary industry not specified in company profile");
+    potentialConcerns.push("Primary industry missing from company profile");
   } else {
     industryScore = 0;
-    industryStatus = "not_matched";
-    industryExplanation = `Tender requires ${tender.category} capabilities, differing from your declared focus (${profile.industry}).`;
     notMatched.push(`Core industry differs (${profile.industry} vs ${tender.category})`);
     potentialConcerns.push(`Industry mismatch (${tender.category} required)`);
   }
@@ -272,121 +425,117 @@ export function evaluateEligibility(
   criteriaBreakdown.push({
     id: "industry",
     name: "Industry & Category",
-    status: industryStatus,
+    status: industryMatch.status,
     score: industryScore,
     maxScore: 25,
-    explanation: industryExplanation,
-    profileValue: profile.industry,
+    explanation: industryMatch.explanation,
+    profileValue: profile.industry || "Not specified",
     requirementValue: tender.category,
   });
 
   // CRITERION 2: Annual Turnover Requirement (Max 20 pts)
-  const profileTurnover = getTurnoverEstCrores(profile.annualTurnover);
+  const turnoverOutcome = evaluateTurnoverRequirement(
+    {
+      requirementText: tender.requiredTurnover,
+      fallbackMinCrores: tender.requiredTurnoverMinCrores,
+    },
+    profile
+  );
   let turnoverScore = 0;
-  let turnoverStatus: "matched" | "review" | "not_matched" | "not_available" = "not_matched";
-  let turnoverExplanation = "";
 
-  if (profileTurnover >= tender.requiredTurnoverMinCrores) {
+  if (turnoverOutcome.status === "matched") {
     turnoverScore = 20;
-    turnoverStatus = "matched";
-    turnoverExplanation = `Tender requires ${tender.requiredTurnover} and your reported turnover range (${profile.annualTurnover}) satisfies the minimum threshold.`;
     whyMatches.push("Turnover requirement appears satisfied");
     whyWorthReviewing.push(`Reported turnover (${profile.annualTurnover}) exceeds stated minimum threshold`);
-  } else if (profileTurnover >= tender.requiredTurnoverMinCrores * 0.7) {
+  } else if (turnoverOutcome.status === "review") {
     turnoverScore = 10;
-    turnoverStatus = "review";
-    turnoverExplanation = `Tender requires ${tender.requiredTurnover} and your profile indicates ${profile.annualTurnover}. Verify whether MSME exemption, JV consortium, or 3-year averaging applies.`;
-    needsReview.push("Turnover requirement is close to cut-off; verify exemptions or joint ventures");
-    potentialConcerns.push("Turnover margin is narrow; verify 3-year audited financial certificates");
+    needsReview.push("Turnover requirement overlaps your declared range or exemptions; verify audited CA figures");
+    potentialConcerns.push("Turnover margin requires verification against 3-year audited financial certificates");
+  } else if (turnoverOutcome.status === "not_available") {
+    turnoverScore = 0;
+    needsReview.push("Annual turnover not provided in company profile");
+    potentialConcerns.push("Annual turnover missing from company profile");
   } else {
     turnoverScore = 0;
-    turnoverStatus = "not_matched";
-    turnoverExplanation = `Tender requires ${tender.requiredTurnover}, which exceeds your declared turnover range of ${profile.annualTurnover}.`;
-    notMatched.push(`Reported turnover (${profile.annualTurnover}) is below mandated minimum`);
+    notMatched.push(`Reported turnover (${profile.annualTurnover || "Not specified"}) is below mandated minimum`);
     potentialConcerns.push("Mandated turnover not met based on declared profile");
   }
 
   criteriaBreakdown.push({
     id: "turnover",
     name: "Annual Turnover",
-    status: turnoverStatus,
+    status: turnoverOutcome.status,
     score: turnoverScore,
     maxScore: 20,
-    explanation: turnoverExplanation,
-    profileValue: profile.annualTurnover,
+    explanation: turnoverOutcome.explanation,
+    profileValue: turnoverOutcome.companyValue,
     requirementValue: tender.requiredTurnover,
   });
 
   // CRITERION 3: Years of Business / Experience (Max 15 pts)
-  const profileYears = getExperienceEstYears(profile.yearsInBusiness);
+  const expOutcome = evaluateExperienceRequirement(
+    {
+      requirementText: tender.requiredExperience,
+      fallbackExperienceYears: tender.requiredExperienceYears,
+    },
+    profile
+  );
   let expScore = 0;
-  let expStatus: "matched" | "review" | "not_matched" | "not_available" = "not_matched";
-  let expExplanation = "";
 
-  if (profileYears >= tender.requiredExperienceYears) {
+  if (expOutcome.status === "matched") {
     expScore = 15;
-    expStatus = "matched";
-    expExplanation = `Tender mandates ${tender.requiredExperience} and your profile indicates ${profile.yearsInBusiness} in business.`;
     whyMatches.push("Experience requirement appears satisfied");
     whyWorthReviewing.push(`Years in business (${profile.yearsInBusiness}) meets minimum experience`);
-  } else if (profileYears >= tender.requiredExperienceYears - 1) {
+  } else if (expOutcome.status === "review") {
     expScore = 8;
-    expStatus = "review";
-    expExplanation = `Tender mandates ${tender.requiredExperience} and your profile indicates ${profile.yearsInBusiness}. Check if DPIIT Startup or MSME relaxations on prior experience apply.`;
-    needsReview.push("Experience requirement needs verification; check for Startup / MSME waivers");
-    potentialConcerns.push("Required experience is close to stated business tenure");
+    needsReview.push("Experience requirement needs verification; check incorporation date or Startup / MSME waivers");
+    potentialConcerns.push("Required experience overlaps stated business tenure or needs project-level proof");
+  } else if (expOutcome.status === "not_available") {
+    expScore = 0;
+    needsReview.push("Years in business not provided in company profile");
+    potentialConcerns.push("Business experience missing from company profile");
   } else {
     expScore = 0;
-    expStatus = "not_matched";
-    expExplanation = `Tender mandates ${tender.requiredExperience}, which exceeds your reported business tenure (${profile.yearsInBusiness}).`;
-    notMatched.push(`Years in business (${profile.yearsInBusiness}) below mandated minimum tenure`);
+    notMatched.push(`Years in business (${profile.yearsInBusiness || "Not specified"}) below mandated minimum tenure`);
     potentialConcerns.push("Experience requirement appears unmet based on current profile");
   }
 
   criteriaBreakdown.push({
     id: "experience",
     name: "Experience & Track Record",
-    status: expStatus,
+    status: expOutcome.status,
     score: expScore,
     maxScore: 15,
-    explanation: expExplanation,
-    profileValue: profile.yearsInBusiness,
+    explanation: expOutcome.explanation,
+    profileValue: expOutcome.companyValue,
     requirementValue: tender.requiredExperience,
   });
 
   // CRITERION 4: Location / Jurisdiction (Max 10 pts)
-  const operatesPanIndia = profile.operatingStates.some((s) => s.toLowerCase().includes("pan-india"));
-  const operatesInLocation =
-    operatesPanIndia ||
-    profile.operatingStates.some((s) => tender.location.toLowerCase().includes(s.toLowerCase())) ||
-    tender.location.toLowerCase().includes("pan-india");
-
+  const locMatch = evaluateLocationMatch(tender.location, profile);
   let locScore = 0;
-  let locStatus: "matched" | "review" | "not_matched" | "not_available" = "not_matched";
-  let locExplanation = "";
 
-  if (operatesInLocation) {
+  if (locMatch.status === "matched") {
     locScore = 10;
-    locStatus = "matched";
-    locExplanation = `Tender location (${tender.location}) is within your declared operating jurisdictions.`;
     whyMatches.push("Location appears compatible with operating states");
     whyWorthReviewing.push(`Execution jurisdiction (${tender.location}) aligns with your operating regions`);
-  } else {
+  } else if (locMatch.status === "review") {
     locScore = 4;
-    locStatus = "review";
-    locExplanation = `Tender deployment is in ${tender.location}; check whether establishing a local registered office or site facility is mandatory.`;
     needsReview.push(`Location is outside primary declared states (${tender.location}); verify site presence terms`);
     potentialConcerns.push(`Tender in ${tender.location}; verify whether local branch office is mandatory`);
+  } else {
+    locScore = 0;
+    needsReview.push("Operating location missing in company profile; verify tender jurisdiction");
   }
 
   criteriaBreakdown.push({
     id: "location",
     name: "Location / Jurisdiction",
-    status: locStatus,
+    status: locMatch.status,
     score: locScore,
     maxScore: 10,
-    explanation: locExplanation,
-    profileValue: profile.operatingStates.join(", ") || profile.businessLocation,
+    explanation: locMatch.explanation,
+    profileValue: (profile.operatingStates ?? []).join(", ") || profile.businessLocation || "Not specified",
     requirementValue: tender.location,
   });
 
@@ -401,7 +550,7 @@ export function evaluateEligibility(
     servicesExplanation = "No services or products listed in company profile.";
     needsReview.push("Add services/products to company profile to calculate exact scope match");
   } else {
-    const servicesText = `${profile.servicesOffered} ${profile.companyDescription}`.toLowerCase();
+    const servicesText = `${profile.servicesOffered} ${profile.companyDescription || ""}`.toLowerCase();
     const tenderText = `${tender.title} ${tender.description} ${tender.scopeOfWork.join(" ")}`.toLowerCase();
 
     // Check key vocabulary overlap
@@ -447,57 +596,40 @@ export function evaluateEligibility(
   });
 
   // CRITERION 6: Required Certifications (Max 10 pts)
+  const certEvaluation = evaluateCertificationSet(tender.requiredCertifications, profile);
   let certScore = 0;
-  let certStatus: "matched" | "review" | "not_matched" | "not_available" = "not_available";
-  let certExplanation = "";
 
-  if (!profile.certifications || profile.certifications.length === 0) {
+  if (certEvaluation.status === "matched") {
+    certScore = 10;
+    whyMatches.push("Mandatory certifications appear fully satisfied");
+    whyWorthReviewing.push("Holds all mandatory statutory registrations");
+  } else if (certEvaluation.status === "review") {
+    certScore = 6;
+    const gaps = [
+      ...certEvaluation.review,
+      ...certEvaluation.missing,
+      ...certEvaluation.unavailable,
+    ];
+    needsReview.push(`Specific certifications need verification (${gaps.join(", ")})`);
+    potentialConcerns.push(`Tender requires ${gaps.join(", ")}; verify if mandatory before bid submission`);
+  } else if (certEvaluation.status === "not_available") {
     certScore = 0;
-    certStatus = "not_available";
-    certExplanation = "No government certifications declared in company profile.";
     notMatched.push("Mandatory certifications not found in profile");
     potentialConcerns.push("Profile has no certifications declared");
   } else {
-    const matchedCerts = tender.requiredCertifications.filter((rc) =>
-      profile.certifications.some((pc) =>
-        pc.toLowerCase().includes(rc.toLowerCase()) || rc.toLowerCase().includes(pc.toLowerCase())
-      )
-    );
-
-    const hasMSMEorStartup = profile.certifications.some((c) =>
-      c.toLowerCase().includes("msme") || c.toLowerCase().includes("startup")
-    );
-
-    if (matchedCerts.length === tender.requiredCertifications.length) {
-      certScore = 10;
-      certStatus = "matched";
-      certExplanation = `Your company holds all required certifications (${matchedCerts.join(", ")}).`;
-      whyMatches.push("Mandatory certifications appear fully satisfied");
-      whyWorthReviewing.push("Holds all mandatory statutory registrations");
-    } else if (matchedCerts.length > 0 || hasMSMEorStartup) {
-      certScore = 6;
-      certStatus = "review";
-      const missingCerts = tender.requiredCertifications.filter((rc) => !matchedCerts.includes(rc));
-      certExplanation = `Holds ${matchedCerts.length > 0 ? matchedCerts.join(", ") : "statutory registrations"}. Verify specific licenses: ${missingCerts.join(", ")}.`;
-      needsReview.push(`Specific certifications need verification (${missingCerts.join(", ")})`);
-      potentialConcerns.push(`Tender requires ${missingCerts.join(", ")}; verify if mandatory before bid submission`);
-    } else {
-      certScore = 0;
-      certStatus = "not_matched";
-      certExplanation = `Mandated certifications (${tender.requiredCertifications.join(", ")}) were not found in your company profile.`;
-      notMatched.push(`Required certifications (${tender.requiredCertifications.join(", ")}) not found in profile`);
-      potentialConcerns.push(`Specific certifications (${tender.requiredCertifications.join(", ")}) missing from profile`);
-    }
+    certScore = 0;
+    notMatched.push(`Required certifications (${tender.requiredCertifications.join(", ")}) not found in profile`);
+    potentialConcerns.push(`Specific certifications (${tender.requiredCertifications.join(", ")}) missing from profile`);
   }
 
   criteriaBreakdown.push({
     id: "certifications",
     name: "Required Certifications",
-    status: certStatus,
+    status: certEvaluation.status,
     score: certScore,
     maxScore: 10,
-    explanation: certExplanation,
-    profileValue: profile.certifications.join(", ") || "None declared",
+    explanation: certEvaluation.explanation,
+    profileValue: (profile.certifications ?? []).join(", ") || "None declared",
     requirementValue: tender.requiredCertifications.join(", "),
   });
 
@@ -506,8 +638,13 @@ export function evaluateEligibility(
   let sizeStatus: "matched" | "review" | "not_matched" | "not_available" = "matched";
   let sizeExplanation = "";
 
-  const employeeText = profile.employeeCount || "11 - 25 employees";
-  if (tender.estimatedValue >= 100000000) {
+  const employeeText = profile.employeeCount?.trim() || "";
+  if (!employeeText) {
+    sizeScore = 0;
+    sizeStatus = "not_available";
+    sizeExplanation = "Team size not declared in company profile.";
+    needsReview.push("Team size not declared in company profile");
+  } else if (tender.estimatedValue >= 100000000) {
     // High-value tender (> ₹10 Cr)
     if (employeeText.includes("500+") || employeeText.includes("201 - 500") || employeeText.includes("51 - 200")) {
       sizeScore = 5;
@@ -537,7 +674,7 @@ export function evaluateEligibility(
     score: sizeScore,
     maxScore: 5,
     explanation: sizeExplanation,
-    profileValue: profile.employeeCount || "Not specified",
+    profileValue: employeeText || "Not specified",
     requirementValue: tender.estimatedValue >= 100000000 ? "Minimum 25+ headcount recommended" : "Standard team scale",
   });
 
@@ -550,11 +687,7 @@ export function evaluateEligibility(
     )
   );
 
-  let matchStatus: MatchStatus = "Potential Match";
-  if (totalScore >= 80) matchStatus = "Strong Match";
-  else if (totalScore >= 60) matchStatus = "Potential Match";
-  else if (totalScore >= 50) matchStatus = "Needs Review";
-  else matchStatus = "Low Match";
+  const matchStatus = classifyMatchScore(totalScore);
 
   const verificationItems: string[] = [
     `Verify minimum turnover requirement: ${tender.requiredTurnover}`,
@@ -568,7 +701,7 @@ export function evaluateEligibility(
   return {
     score: totalScore,
     status: matchStatus,
-    summary: `Based on your current company profile (${profile.companyName}), this tender shows a Profile Match Score of ${totalScore}/100 (${matchStatus}).`,
+    summary: `Based on your current company profile (${profile.companyName || "Active Business"}), this tender shows a Profile Match Score of ${totalScore}/100 (${matchStatus}).`,
     criteria: criteriaBreakdown,
     whyMatches,
     needsReview,

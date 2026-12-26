@@ -32,6 +32,13 @@ export type MatchStatus =
   | "Needs Review"
   | "Low Match";
 
+export type TenderLifecycleStatus =
+  | "Open"
+  | "Closing Soon"
+  | "Closed"
+  | "Expired"
+  | "Upcoming";
+
 export type CriterionStatus =
   | "matched"
   | "review"
@@ -49,6 +56,12 @@ export interface CompanyProfile {
   operatingStates: string[]; // e.g. ["Maharashtra", "Karnataka", "Pan-India"]
   certifications: string[]; // e.g. ["MSME / Udyam", "GST Registered", "ISO 9001:2015", "Startup India (DPIIT)"]
   companyDescription: string;
+  largestProjectValueCrores?: number; // Optional highest completed project value in INR Crores
+  completedSimilarProjectsCount?: number; // Optional count of similar completed projects
+  relevantProjectExperience?: string; // Optional narrative description of past executed work orders
+  hasGovtOrPsuExperience?: boolean; // Optional declaration of Govt / PSU client work order history
+  netWorthCrores?: number; // Optional audited Net Worth in INR Crores
+  workingCapitalCrores?: number; // Optional available Working Capital / Solvency in INR Crores
   updatedAt?: string;
 }
 
@@ -64,7 +77,9 @@ export interface Tender {
   closingDate: string; // ISO format or YYYY-MM-DD
   description: string;
   scopeOfWork: string[];
+  /** @deprecated Static seed value only. Always use evaluateEligibility() for runtime scoring. */
   matchPercentage: number;
+  /** @deprecated Static seed value only. Always use evaluateEligibility() for runtime status. */
   matchStatus: MatchStatus;
   requiredExperience: string;
   requiredExperienceYears: number;
@@ -115,12 +130,15 @@ export interface ProfileCompleteness {
   isComplete: boolean;
 }
 
+export type ScoreRangeFilter = "all" | "80_100" | "60_79" | "50_59" | "below_50";
+
 export interface FilterOptions {
   searchQuery: string;
   category: string;
   location: string;
   matchStatus: string;
-  scoreRange: string; // "all" | "90_plus" | "75_89" | "50_74" | "below_50"
+  lifecycleStatus?: string;
+  scoreRange: ScoreRangeFilter | string;
   worthReviewingOnly: boolean;
   sortBy: "best_match" | "closing_soon" | "highest_value" | "lowest_value";
 }
@@ -134,7 +152,8 @@ export type ExtractedRequirementCategory =
   | "experience"
   | "technical"
   | "certification"
-  | "legal";
+  | "legal"
+  | "geographical";
 
 export interface ExtractedRequirement {
   id: string;
@@ -145,6 +164,11 @@ export interface ExtractedRequirement {
   status: CriterionStatus;
   explanation: string;
   sourceReference: string;
+  sourcePage?: number;
+  sourceSnippet?: string;
+  quoteVerified?: boolean;
+  isAmbiguous?: boolean;
+  hasConflict?: boolean;
 }
 
 export interface RequiredDocumentItem {
@@ -198,6 +222,21 @@ export interface DocumentAnalysisSummaryCounts {
   notAvailableCount: number;
 }
 
+export interface DocumentAnalysisProvenance {
+  providerName: string;
+  mode: "mock" | "openai" | "custom";
+  isLiveAI: boolean;
+  isDemoData: boolean;
+}
+
+export interface DocumentCoverageInfo {
+  totalPages: number;
+  includedPages: number[];
+  omittedPages: number[];
+  isTruncated: boolean;
+  analyzedChars?: number;
+}
+
 export interface TenderDocumentAnalysis {
   id: string;
   tenderId: string;
@@ -213,6 +252,7 @@ export interface TenderDocumentAnalysis {
   technicalRequirements: ExtractedRequirement[];
   certificationRequirements: ExtractedRequirement[];
   legalRegistrationRequirements: ExtractedRequirement[];
+  geographicalRequirements?: ExtractedRequirement[];
   requiredDocuments: RequiredDocumentItem[];
   importantDates: TenderDates;
   feesAndEMD: TenderFeesAndEMD;
@@ -220,4 +260,6 @@ export interface TenderDocumentAnalysis {
   sideBySideComparison: ComparisonItem[];
   summaryCounts: DocumentAnalysisSummaryCounts;
   recommendedNextStep: string;
+  provenance?: DocumentAnalysisProvenance;
+  documentCoverage?: DocumentCoverageInfo;
 }
