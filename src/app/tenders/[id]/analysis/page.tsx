@@ -1094,6 +1094,9 @@ function DocumentAnalysisContent() {
       {/* Interactive Bid Checklist Modal */}
       <ChecklistModal
         tender={tender}
+        analysis={analysis}
+        analysisSavedAt={record.savedAt}
+        isMockAnalysis={isMockAnalysis}
         isOpen={showChecklistModal}
         onClose={() => setShowChecklistModal(false)}
       />

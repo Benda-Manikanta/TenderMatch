@@ -1,103 +1,159 @@
 "use client";
 
-import React, { useState } from "react";
-import { Tender } from "@/types";
+import React, { useMemo } from "react";
+import { useRouter } from "next/navigation";
+import { Tender, TenderDocumentAnalysis } from "@/types";
+import { useProfile } from "@/lib/storage";
+import { useStoredAnalysis } from "@/lib/analysisStorage";
+import {
+  ChecklistRequirementStatus,
+  generateBidChecklist,
+  saveChecklistState,
+  toggleChecklistItem,
+  useBidChecklistState,
+} from "@/lib/checklist";
 import {
   X,
   CheckSquare,
   Square,
   Printer,
+  AlertTriangle,
+  UploadCloud,
+  RotateCcw,
+  FileText,
+  Loader2,
 } from "lucide-react";
 
 interface ChecklistModalProps {
   tender: Tender;
+  analysis?: TenderDocumentAnalysis | null;
+  analysisSavedAt?: string;
+  isMockAnalysis?: boolean;
   isOpen: boolean;
   onClose: () => void;
 }
 
-interface ChecklistItem {
-  id: string;
-  category: "Technical Bid" | "Financial Bid" | "Statutory & Compliance";
-  title: string;
-  description: string;
-  mandatory: boolean;
-}
-
-const DEFAULT_CHECKLIST: ChecklistItem[] = [
-  {
-    id: "c-1",
-    category: "Statutory & Compliance",
-    title: "GST Registration Certificate & Latest GSTR-3B Return",
-    description: "Valid GSTIN document matching registered entity name",
-    mandatory: true,
-  },
-  {
-    id: "c-2",
-    category: "Statutory & Compliance",
-    title: "MSME / Udyam Certificate or EMD Proof",
-    description: "Original Bank Guarantee, FDR, or valid MSME certificate for EMD waiver",
-    mandatory: true,
-  },
-  {
-    id: "c-3",
-    category: "Statutory & Compliance",
-    title: "CA-Certified Turnover Certificate with UDIN",
-    description: "Audited profit and loss statements across last 3 financial years",
-    mandatory: true,
-  },
-  {
-    id: "c-4",
-    category: "Statutory & Compliance",
-    title: "Non-Blacklisting Undertaking on Stamp Paper",
-    description: "Notarized affidavit declaring entity has not been debarred by any PSU/Govt department",
-    mandatory: true,
-  },
-  {
-    id: "c-5",
-    category: "Technical Bid",
-    title: "Work Completion Certificates / Client Testimonials",
-    description: "Proof of executing projects meeting minimum value threshold within last 5 years",
-    mandatory: true,
-  },
-  {
-    id: "c-6",
-    category: "Technical Bid",
-    title: "Power of Attorney (PoA) / Board Resolution",
-    description: "Authorizing the digital signature signatory to submit tender responses",
-    mandatory: true,
-  },
-  {
-    id: "c-7",
-    category: "Technical Bid",
-    title: "Technical Compliance Matrix & Datasheets",
-    description: "Clause-by-clause compliance statement on bidder's official letterhead",
-    mandatory: true,
-  },
-  {
-    id: "c-8",
-    category: "Financial Bid",
-    title: "Duly Filled Bill of Quantities (BoQ) Template",
-    description: "Item-rate or percentage breakdown uploaded into designated encrypted envelope",
-    mandatory: true,
-  },
-];
-
 export function ChecklistModal({
   tender,
+  analysis: analysisProp,
+  analysisSavedAt,
+  isMockAnalysis: isMockProp,
   isOpen,
   onClose,
 }: ChecklistModalProps) {
-  const [checkedIds, setCheckedIds] = useState<string[]>(["c-1", "c-2"]);
+  const router = useRouter();
+  const profile = useProfile();
+
+  // Only consult stored analysis if caller didn't pass an explicit analysis object
+  const storedLoad = useStoredAnalysis(
+    tender.id,
+    null,
+    profile
+  );
+
+  const activeAnalysis = useMemo(() => {
+    if (analysisProp !== undefined) return analysisProp;
+    if (storedLoad.status === "found") return storedLoad.record.analysis;
+    return null;
+  }, [analysisProp, storedLoad]);
+
+  const activeSavedAt =
+    analysisSavedAt ??
+    (storedLoad.status === "found" ? storedLoad.record.savedAt : undefined);
+
+  const isMock =
+    isMockProp ??
+    (storedLoad.status === "found"
+      ? storedLoad.isMockAnalysis
+      : activeAnalysis?.provenance?.isDemoData ?? false);
+
+  const checklist = useMemo(
+    () => generateBidChecklist(activeAnalysis, { savedAt: activeSavedAt }),
+    [activeAnalysis, activeSavedAt]
+  );
+
+  const validItemIds = useMemo(
+    () => checklist.items.map((item) => item.id),
+    [checklist.items]
+  );
+
+  const checklistState = useBidChecklistState(
+    tender.id,
+    checklist.analysisVersion,
+    validItemIds
+  );
 
   if (!isOpen) return null;
 
-  const toggleCheck = (id: string) => {
-    setCheckedIds((prev) =>
-      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
-    );
+  const isLoading = analysisProp === undefined && storedLoad.status === "loading";
+  const checkedIds = checklistState.checkedIds;
+  const totalItems = checklist.items.length;
+  const progress =
+    totalItems > 0 ? Math.round((checkedIds.length / totalItems) * 100) : 0;
+
+  const handleToggle = (itemId: string) => {
+    if (!activeAnalysis || !checklist.analysisVersion) return;
+    toggleChecklistItem({
+      tenderId: tender.id,
+      analysisVersion: checklist.analysisVersion,
+      documentName: activeAnalysis.documentName,
+      validItemIds,
+      itemId,
+    });
   };
 
-  const progress = Math.round((checkedIds.length / DEFAULT_CHECKLIST.length) * 100);
+  const handleStartFresh = () => {
+    if (!activeAnalysis || !checklist.analysisVersion) return;
+    saveChecklistState({
+      tenderId: tender.id,
+      analysisVersion: checklist.analysisVersion,
+      documentName: activeAnalysis.documentName,
+      checkedItemIds: [],
+    });
+  };
+
+  const handleRestoreMatching = () => {
+    if (!activeAnalysis || !checklist.analysisVersion) return;
+    saveChecklistState({
+      tenderId: tender.id,
+      analysisVersion: checklist.analysisVersion,
+      documentName: activeAnalysis.documentName,
+      checkedItemIds: checklistState.matchingCarryoverIds,
+    });
+  };
+
+  const handleGoToUpload = () => {
+    onClose();
+    const uploadSection = document.getElementById("upload-tender-document");
+    if (uploadSection) {
+      uploadSection.scrollIntoView({ behavior: "smooth" });
+    } else {
+      router.push(`/tenders/${tender.id}#upload-tender-document`);
+    }
+  };
+
+  const renderRequirementStatusBadge = (status: ChecklistRequirementStatus) => {
+    switch (status) {
+      case "mandatory":
+        return (
+          <span className="px-1.5 py-0.5 rounded text-[10px] bg-rose-100 text-rose-700 font-semibold border border-rose-200">
+            Mandatory
+          </span>
+        );
+      case "optional":
+        return (
+          <span className="px-1.5 py-0.5 rounded text-[10px] bg-blue-50 text-blue-700 font-semibold border border-blue-200">
+            Optional / Recommended
+          </span>
+        );
+      case "unclear":
+        return (
+          <span className="px-1.5 py-0.5 rounded text-[10px] bg-amber-100 text-amber-800 font-semibold border border-amber-200">
+            Unclear / Conditional
+          </span>
+        );
+    }
+  };
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-xs p-4 overflow-y-auto">
@@ -105,116 +161,276 @@ export function ChecklistModal({
         {/* Header */}
         <div className="px-6 py-4 bg-slate-900 text-white flex items-center justify-between">
           <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-lg bg-emerald-600 flex items-center justify-center text-white">
+            <div className="w-8 h-8 rounded-lg bg-emerald-600 flex items-center justify-center text-white shrink-0">
               <CheckSquare className="w-4 h-4" />
             </div>
             <div>
-              <h3 className="text-base font-bold text-white leading-tight">
-                Submission & Compliance Checklist
-              </h3>
+              <div className="flex items-center gap-2 flex-wrap">
+                <h3 className="text-base font-bold text-white leading-tight">
+                  Submission & Compliance Checklist
+                </h3>
+                {activeAnalysis && (
+                  <span
+                    className={`px-2 py-0.5 rounded text-[10px] font-semibold ${
+                      isMock
+                        ? "bg-amber-500/20 text-amber-200 border border-amber-400/30"
+                        : "bg-emerald-500/20 text-emerald-200 border border-emerald-400/30"
+                    }`}
+                  >
+                    {isMock ? "Demo Analysis" : "Live AI Analysis"}
+                  </span>
+                )}
+              </div>
               <p className="text-xs text-slate-400">
-                Mandatory Documentation for Bid Submission
+                {activeAnalysis
+                  ? `Extracted from ${activeAnalysis.documentName}`
+                  : "Requires a valid tender document analysis"}
               </p>
             </div>
           </div>
           <button
             onClick={onClose}
-            className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors"
+            className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
+            aria-label="Close checklist modal"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
-        {/* Tender Context & Progress Bar */}
-        <div className="px-6 py-3.5 bg-slate-50 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div>
-            <p className="text-xs font-semibold text-slate-900 truncate max-w-md">
-              {tender.title}
-            </p>
-            <p className="text-[11px] text-slate-500 font-mono">
-              {tender.tenderNumber} • Closes: {tender.closingDate}
+        {/* Loading State */}
+        {isLoading ? (
+          <div className="p-10 text-center space-y-3">
+            <Loader2 className="w-7 h-7 text-blue-600 animate-spin mx-auto" />
+            <p className="text-xs font-semibold text-slate-600">
+              Loading saved tender analysis...
             </p>
           </div>
-          <div className="flex items-center gap-3 shrink-0">
-            <div className="text-right">
-              <span className="text-xs font-bold text-slate-800">{progress}% Ready</span>
-              <span className="text-[10px] text-slate-500 block">
-                {checkedIds.length} of {DEFAULT_CHECKLIST.length} completed
-              </span>
+        ) : !activeAnalysis ? (
+          /* Missing Analysis State */
+          <div className="p-6 sm:p-8 space-y-5">
+            <div className="p-5 rounded-xl bg-amber-50 border border-amber-200 flex items-start gap-3">
+              <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+              <div className="space-y-1.5 text-xs">
+                <h4 className="font-bold text-slate-900 text-sm">
+                  Document Analysis Required First
+                </h4>
+                <p className="text-slate-700 leading-relaxed">
+                  No valid document analysis was found for{" "}
+                  <strong className="text-slate-900">{tender.title}</strong>. Upload and analyze the official tender PDF first so your checklist reflects the tender&apos;s actual submission requirements—generic items are not invented.
+                </p>
+              </div>
             </div>
-            <div className="w-20 bg-slate-200 h-2 rounded-full overflow-hidden">
-              <div
-                className="bg-emerald-500 h-full transition-all duration-300"
-                style={{ width: `${progress}%` }}
-              />
-            </div>
-          </div>
-        </div>
 
-        {/* Checklist items */}
-        <div className="p-6 space-y-3 max-h-[60vh] overflow-y-auto">
-          {DEFAULT_CHECKLIST.map((item) => {
-            const isChecked = checkedIds.includes(item.id);
-            return (
-              <div
-                key={item.id}
-                onClick={() => toggleCheck(item.id)}
-                className={`p-3.5 rounded-xl border text-xs cursor-pointer transition-all flex items-start gap-3 ${
-                  isChecked
-                    ? "bg-emerald-50/60 border-emerald-200 text-slate-900"
-                    : "bg-white border-slate-200 text-slate-700 hover:bg-slate-50"
-                }`}
+            <div className="flex flex-wrap items-center justify-end gap-3">
+              <button
+                type="button"
+                onClick={handleGoToUpload}
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold shadow-sm transition-colors cursor-pointer"
               >
-                <button
-                  type="button"
-                  className="mt-0.5 text-emerald-600 shrink-0"
-                  aria-label={isChecked ? "Mark incomplete" : "Mark complete"}
-                >
-                  {isChecked ? (
-                    <CheckSquare className="w-4 h-4 fill-emerald-600 text-white" />
-                  ) : (
-                    <Square className="w-4 h-4 text-slate-400" />
-                  )}
-                </button>
-                <div className="flex-1">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <span className={`font-semibold ${isChecked ? "line-through text-slate-500" : "text-slate-900"}`}>
-                      {item.title}
+                <UploadCloud className="w-4 h-4" />
+                <span>Upload & Analyze Tender PDF</span>
+              </button>
+              <button
+                type="button"
+                onClick={onClose}
+                className="px-4 py-2 text-xs font-semibold rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-50 transition-colors cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        ) : (
+          <>
+            {/* Tender Context & Progress Bar */}
+            <div className="px-6 py-3.5 bg-slate-50 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="space-y-1">
+                <p className="text-xs font-semibold text-slate-900 truncate max-w-md">
+                  {tender.title}
+                </p>
+                <p className="text-[11px] text-slate-500 font-mono">
+                  {tender.tenderNumber} • Closes: {tender.closingDate}
+                </p>
+                {totalItems > 0 && (
+                  <div className="flex items-center gap-2 flex-wrap text-[10px] pt-0.5">
+                    <span className="px-1.5 py-0.2 rounded bg-rose-50 text-rose-700 border border-rose-200 font-semibold">
+                      {checklist.counts.mandatory} Mandatory
                     </span>
-                    <span className="px-1.5 py-0.2 rounded text-[10px] bg-slate-100 text-slate-600 border border-slate-200">
-                      {item.category}
+                    <span className="px-1.5 py-0.2 rounded bg-blue-50 text-blue-700 border border-blue-200 font-semibold">
+                      {checklist.counts.optional} Optional
                     </span>
-                    {item.mandatory && (
-                      <span className="text-[10px] text-rose-600 font-semibold">
-                        Mandatory
-                      </span>
-                    )}
+                    <span className="px-1.5 py-0.2 rounded bg-amber-50 text-amber-800 border border-amber-200 font-semibold">
+                      {checklist.counts.unclear} Unclear
+                    </span>
                   </div>
-                  <p className="text-slate-500 text-[11px] mt-0.5 leading-relaxed">
-                    {item.description}
-                  </p>
+                )}
+              </div>
+
+              <div className="flex items-center gap-3 shrink-0">
+                <div className="text-right">
+                  <span className="text-xs font-bold text-slate-800">
+                    {progress}% Ready
+                  </span>
+                  <span className="text-[10px] text-slate-500 block">
+                    {checkedIds.length} of {totalItems} completed
+                  </span>
+                </div>
+                <div className="w-20 bg-slate-200 h-2 rounded-full overflow-hidden">
+                  <div
+                    className="bg-emerald-500 h-full transition-all duration-300"
+                    style={{ width: `${progress}%` }}
+                  />
                 </div>
               </div>
-            );
-          })}
-        </div>
+            </div>
 
-        {/* Footer */}
-        <div className="px-6 py-3.5 bg-slate-50 border-t border-slate-200 flex items-center justify-between gap-3">
-          <button
-            onClick={() => window.print()}
-            className="inline-flex items-center gap-1.5 text-xs text-slate-600 hover:text-slate-900 font-medium"
-          >
-            <Printer className="w-3.5 h-3.5" />
-            <span>Print Checklist</span>
-          </button>
-          <button
-            onClick={onClose}
-            className="px-4 py-2 text-xs font-semibold rounded-lg bg-slate-900 hover:bg-slate-800 text-white transition-colors"
-          >
-            Done
-          </button>
-        </div>
+            {/* Outdated Checklist Detection Banner */}
+            {checklistState.isOutdated && (
+              <div className="mx-6 mt-4 p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-950 space-y-2">
+                <div className="flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                  <div className="space-y-0.5">
+                    <p className="font-bold">
+                      Checklist updated for new analysis — previous progress is outdated
+                    </p>
+                    <p className="text-[11px] text-amber-900 leading-relaxed">
+                      Previous progress was saved for{" "}
+                      <strong>
+                        {checklistState.previousDocumentName || "an earlier analysis"}
+                      </strong>
+                      . New items remain unchecked so nothing is silently marked complete.
+                    </p>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 pl-6">
+                  <button
+                    type="button"
+                    onClick={handleStartFresh}
+                    className="px-2.5 py-1 rounded bg-white border border-amber-300 text-amber-900 font-semibold text-[11px] hover:bg-amber-100 transition-colors cursor-pointer"
+                  >
+                    Start Fresh
+                  </button>
+                  {checklistState.matchingCarryoverIds.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleRestoreMatching}
+                      className="px-2.5 py-1 rounded bg-amber-700 text-white font-semibold text-[11px] hover:bg-amber-800 transition-colors cursor-pointer"
+                    >
+                      Restore {checklistState.matchingCarryoverIds.length} Matching Item(s)
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* Checklist Items */}
+            <div className="p-6 space-y-3 max-h-[60vh] overflow-y-auto">
+              {totalItems === 0 ? (
+                <div className="p-6 rounded-xl border border-dashed border-slate-200 bg-slate-50/70 text-center space-y-2 text-xs text-slate-600">
+                  <FileText className="w-6 h-6 text-slate-400 mx-auto" />
+                  <p className="font-semibold text-slate-800">
+                    No submission requirements identified in this analysis
+                  </p>
+                  <p className="text-[11px] text-slate-500">
+                    The analysis for {activeAnalysis.documentName} did not extract required documents or actionable submission clauses. Review the original tender document manually.
+                  </p>
+                </div>
+              ) : (
+                checklist.items.map((item) => {
+                  const isChecked = checkedIds.includes(item.id);
+                  return (
+                    <div
+                      key={item.id}
+                      onClick={() => handleToggle(item.id)}
+                      className={`p-3.5 rounded-xl border text-xs cursor-pointer transition-all flex items-start gap-3 ${
+                        isChecked
+                          ? "bg-emerald-50/60 border-emerald-200 text-slate-900"
+                          : "bg-white border-slate-200 text-slate-700 hover:bg-slate-50"
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleToggle(item.id);
+                        }}
+                        className="mt-0.5 text-emerald-600 shrink-0 cursor-pointer"
+                        aria-label={
+                          isChecked
+                            ? `Mark ${item.title} incomplete`
+                            : `Mark ${item.title} complete`
+                        }
+                      >
+                        {isChecked ? (
+                          <CheckSquare className="w-4 h-4 fill-emerald-600 text-white" />
+                        ) : (
+                          <Square className="w-4 h-4 text-slate-400" />
+                        )}
+                      </button>
+                      <div className="flex-1 space-y-1">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span
+                            className={`font-semibold ${
+                              isChecked
+                                ? "line-through text-slate-500"
+                                : "text-slate-900"
+                            }`}
+                          >
+                            {item.title}
+                          </span>
+                          <span className="px-1.5 py-0.5 rounded text-[10px] bg-slate-100 text-slate-600 border border-slate-200">
+                            {item.category}
+                          </span>
+                          {renderRequirementStatusBadge(item.requirementStatus)}
+                        </div>
+                        <p className="text-slate-600 text-[11px] leading-relaxed">
+                          {item.description}
+                        </p>
+                        {item.sourceReference && (
+                          <p className="font-mono text-[10px] text-slate-500">
+                            Source: {item.sourceReference}
+                          </p>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            {/* Footer */}
+            <div className="px-6 py-3.5 bg-slate-50 border-t border-slate-200 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-4">
+                {totalItems > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => window.print()}
+                    className="inline-flex items-center gap-1.5 text-xs text-slate-600 hover:text-slate-900 font-medium cursor-pointer"
+                  >
+                    <Printer className="w-3.5 h-3.5" />
+                    <span>Print Checklist</span>
+                  </button>
+                )}
+                {checkedIds.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleStartFresh}
+                    className="inline-flex items-center gap-1 text-xs text-slate-500 hover:text-rose-700 font-medium cursor-pointer"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>Reset Checks</span>
+                  </button>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={onClose}
+                className="px-4 py-2 text-xs font-semibold rounded-lg bg-slate-900 hover:bg-slate-800 text-white transition-colors cursor-pointer"
+              >
+                Done
+              </button>
+            </div>
+          </>
+        )}
       </div>
     </div>
   );
