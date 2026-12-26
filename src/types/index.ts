@@ -202,6 +202,21 @@ export interface DocumentAnalysisSummaryCounts {
   notAvailableCount: number;
 }
 
+export interface DocumentAnalysisProvenance {
+  providerName: string;
+  mode: "mock" | "openai" | "custom";
+  isLiveAI: boolean;
+  isDemoData: boolean;
+}
+
+export interface DocumentCoverageInfo {
+  totalPages: number;
+  includedPages: number[];
+  omittedPages: number[];
+  isTruncated: boolean;
+  analyzedChars?: number;
+}
+
 export interface TenderDocumentAnalysis {
   id: string;
   tenderId: string;
@@ -224,4 +239,6 @@ export interface TenderDocumentAnalysis {
   sideBySideComparison: ComparisonItem[];
   summaryCounts: DocumentAnalysisSummaryCounts;
   recommendedNextStep: string;
+  provenance?: DocumentAnalysisProvenance;
+  documentCoverage?: DocumentCoverageInfo;
 }

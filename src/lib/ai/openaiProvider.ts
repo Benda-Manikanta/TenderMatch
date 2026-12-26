@@ -7,7 +7,7 @@ import {
 } from "@/types";
 import { DocumentAnalysisInput, DocumentAnalysisProvider } from "./types";
 import { extractPdfText } from "@/lib/document/pdfExtractor";
-import { buildTenderAnalysisContext } from "@/lib/document/chunker";
+import { buildTenderAnalysisContext, ChunkedAnalysisContext } from "@/lib/document/chunker";
 import {
   TENDER_ANALYSIS_SYSTEM_PROMPT,
   buildExtractionUserPrompt,
@@ -166,7 +166,8 @@ export class OpenAIDocumentAnalysisProvider implements DocumentAnalysisProvider 
       tenderTitle,
       category,
       tenderLocation,
-      totalTokens
+      totalTokens,
+      chunkedContext
     );
 
     // 5. Schema Validation Check
@@ -194,7 +195,8 @@ export class OpenAIDocumentAnalysisProvider implements DocumentAnalysisProvider 
     fallbackTitle: string,
     tenderCategory: string,
     tenderLocation: string,
-    totalTokens?: number
+    totalTokens?: number,
+    chunkedContext?: ChunkedAnalysisContext
   ): TenderDocumentAnalysis {
     // 1. Evaluate Financial Requirements
     const financialRequirements: ExtractedRequirement[] = (
@@ -480,6 +482,30 @@ export class OpenAIDocumentAnalysisProvider implements DocumentAnalysisProvider 
       },
       recommendedNextStep:
         "Review items marked ⚠ or ✕ before bidding. Ensure all mandatory supporting documents are certified by your Chartered Accountant.",
+      provenance: {
+        providerName: this.name,
+        mode: "openai",
+        isLiveAI: true,
+        isDemoData: false,
+      },
+      documentCoverage: chunkedContext
+        ? (() => {
+            const includedSet = new Set(chunkedContext.includedPages);
+            const omittedPages: number[] = [];
+            for (let p = 1; p <= chunkedContext.totalPages; p++) {
+              if (!includedSet.has(p)) {
+                omittedPages.push(p);
+              }
+            }
+            return {
+              totalPages: chunkedContext.totalPages,
+              includedPages: chunkedContext.includedPages,
+              omittedPages,
+              isTruncated: chunkedContext.isTruncated,
+              analyzedChars: chunkedContext.totalChars,
+            };
+          })()
+        : undefined,
     };
   }
 }

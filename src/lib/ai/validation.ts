@@ -223,6 +223,38 @@ export function validateDocumentAnalysis(data: unknown): AnalysisValidationResul
     errors.push("Missing or invalid field: recommendedNextStep");
   }
 
+  if (obj.provenance !== undefined) {
+    if (!obj.provenance || typeof obj.provenance !== "object") {
+      errors.push("provenance must be an object when provided.");
+    } else {
+      const prov = obj.provenance as Record<string, unknown>;
+      if (
+        typeof prov.providerName !== "string" ||
+        !["mock", "openai", "custom"].includes(String(prov.mode)) ||
+        typeof prov.isLiveAI !== "boolean" ||
+        typeof prov.isDemoData !== "boolean"
+      ) {
+        errors.push("provenance contains invalid fields.");
+      }
+    }
+  }
+
+  if (obj.documentCoverage !== undefined) {
+    if (!obj.documentCoverage || typeof obj.documentCoverage !== "object") {
+      errors.push("documentCoverage must be an object when provided.");
+    } else {
+      const cov = obj.documentCoverage as Record<string, unknown>;
+      if (
+        typeof cov.totalPages !== "number" ||
+        !Array.isArray(cov.includedPages) ||
+        !Array.isArray(cov.omittedPages) ||
+        typeof cov.isTruncated !== "boolean"
+      ) {
+        errors.push("documentCoverage contains invalid fields.");
+      }
+    }
+  }
+
   if (errors.length > 0) {
     return { valid: false, errors };
   }

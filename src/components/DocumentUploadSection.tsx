@@ -4,6 +4,8 @@ import React, { useState, useRef, useEffect } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useProfile } from "@/lib/storage";
+import { saveStoredAnalysis } from "@/lib/analysisStorage";
+import { ProviderInfo } from "@/lib/ai/types";
 import {
   formatFileSize,
   MAX_PDF_FILE_SIZE_MB,
@@ -41,6 +43,7 @@ interface StreamEventPayload {
   stage?: string;
   success?: boolean;
   analysis?: TenderDocumentAnalysis;
+  providerInfo?: ProviderInfo;
   error?: string;
 }
 
@@ -149,15 +152,21 @@ export function DocumentUploadSection({
     resetFileInput();
   };
 
-  const finishWithAnalysis = (analysis: TenderDocumentAnalysis, fileName: string) => {
+  const finishWithAnalysis = (
+    analysis: TenderDocumentAnalysis,
+    fileName: string,
+    providerInfo?: ProviderInfo
+  ) => {
     setStage("completed");
     try {
-      sessionStorage.setItem(
-        `tender_analysis_${tenderId}`,
-        JSON.stringify(analysis)
-      );
+      saveStoredAnalysis({
+        tenderId,
+        analysis,
+        providerInfo,
+        profile,
+      });
     } catch (storageErr) {
-      console.warn("Could not cache analysis to sessionStorage:", storageErr);
+      console.warn("Could not persist analysis result:", storageErr);
     }
     const encodedName = encodeURIComponent(fileName);
     router.push(`/tenders/${tenderId}/analysis?doc=${encodedName}`);
@@ -221,7 +230,7 @@ export function DocumentUploadSection({
         settled = true;
         isSubmittingRef.current = false;
         xhrRef.current = null;
-        finishWithAnalysis(event.analysis, selectedFile.name);
+        finishWithAnalysis(event.analysis, selectedFile.name, event.providerInfo);
       } else if (event.stage === "failed") {
         settled = true;
         failUpload(event.error || "Document analysis failed. Please try again.");
@@ -288,7 +297,12 @@ export function DocumentUploadSection({
         return;
       }
 
-      let payload: { error?: string; message?: string; analysis?: TenderDocumentAnalysis } = {};
+      let payload: {
+        error?: string;
+        message?: string;
+        analysis?: TenderDocumentAnalysis;
+        providerInfo?: ProviderInfo;
+      } = {};
       try {
         payload = JSON.parse(xhr.responseText || "{}");
       } catch {
@@ -299,7 +313,7 @@ export function DocumentUploadSection({
         settled = true;
         isSubmittingRef.current = false;
         xhrRef.current = null;
-        finishWithAnalysis(payload.analysis, selectedFile.name);
+        finishWithAnalysis(payload.analysis, selectedFile.name, payload.providerInfo);
         return;
       }
 

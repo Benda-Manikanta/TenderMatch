@@ -36,6 +36,13 @@ export class MockDocumentAnalysisProvider implements DocumentAnalysisProvider {
       analysis.documentSizeFormatted = `${formatFileSize(document.size)} PDF`;
     }
 
+    analysis.provenance = {
+      providerName: this.name,
+      mode: "mock",
+      isLiveAI: false,
+      isDemoData: true,
+    };
+
     return analysis;
   }
 }
