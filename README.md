@@ -6,6 +6,36 @@
 
 ---
 
+## Application Preview
+
+All screenshots below are real browser captures from TenderMatch running locally in Demo Mode (`1440×900` desktop, plus `375×812` mobile below).
+
+### Matching Dashboard
+
+![TenderMatch Dashboard](docs/screenshots/dashboard.png)
+
+Displays the active company profile banner, score tier distribution across all 12 catalog notices, deadline lifecycle status notice, multi-criteria filtering, and tenders ranked by heuristic profile match score.
+
+### Government & PSU Tenders Directory
+
+![Government & PSU Tenders Directory](docs/screenshots/tender-directory.png)
+
+Search and filter demonstration public-sector tenders by domain category, region, deadline lifecycle (`Closed` / `Expired`), and canonical match classification (`Strong Match`, `Potential Match`, `Needs Review`, `Low Match`).
+
+### Tender Details & Eligibility Breakdown
+
+![Tender Details & Profile Match Breakdown](docs/screenshots/tender-details.png)
+
+Shows estimated tender value, closing date, EMD/document fee details, and a criterion-by-criterion profile match breakdown (`100/100`) mapped directly to declared business credentials.
+
+### PDF Upload & Document Analysis Interface (Demo Mode)
+
+![PDF Upload & Document Analysis Interface](docs/screenshots/document-upload.png)
+
+Displays the active analyzer mode banner (`Demo Analysis Mode`), 20 MB client/server PDF upload dropzone, privacy notice, and extracted tender scope/eligibility targets. Uploading a text-based tender PDF navigates to `/tenders/[id]/analysis` for structured eligibility evaluation and dynamic bid checklist generation.
+
+---
+
 ## Problem Statement
 
 Public-sector procurement (such as Indian Central Public Procurement Portal / CPPP and GeM tenders) involves dense Notice Inviting Tenders (NITs), Requests for Proposal (RFPs), and Instructions to Bidders (ITBs) spanning dozens or hundreds of pages. Small, medium, and mid-market enterprises frequently waste executive and bid-desk hours discovering mismatched tenders or overlooking subtle disqualifiers—such as single work-order thresholds, net worth requirements, district office mandates, or sector-specific ISO/statutory accreditations.
@@ -234,14 +264,34 @@ Test suites live under [`tests/`](tests/):
 
 ## Screenshots
 
-Static application screenshots are not yet committed to the repository (`docs/screenshots/` is pending capture from a live browser walkthrough). Running the app locally lets you inspect all primary routes directly:
+Verified captures from every primary route are stored in [`docs/screenshots/`](docs/screenshots/):
 
-- `/` — Landing page & historical demo catalog preview
-- `/profile` — Company profile setup, project track record, financials, and custom certifications
-- `/dashboard` — Match tier metrics, profile completeness, and filtered opportunities
-- `/tenders` — Full procurement directory with deadline lifecycle & dynamic filters
-- `/tenders/[id]` — Profile match breakdown, points modal, bid checklist, and hardened PDF uploader
-- `/tenders/[id]/analysis` — Clause-by-clause extracted eligibility report, verified PDF quotes, dates, EMD, and risk flags
+### Landing Page (`/`)
+
+![TenderMatch Landing Page](docs/screenshots/landing-page.png)
+
+Introduces the 3-step qualification workflow, sample demonstration catalog cards, and eligibility pre-check methodology.
+
+### Company Profile Setup (`/profile`)
+
+![Company Profile Setup](docs/screenshots/company-profile.png)
+
+Collects business identity, annual turnover, optional audited net worth and working capital, completed project track record, GST/MSME/ISO registrations, custom certifications, and includes a one-click sample data filler for evaluation.
+
+### Mobile Responsive Dashboard (`/dashboard`, 375×812)
+
+![TenderMatch Mobile Dashboard](docs/screenshots/dashboard-mobile.png)
+
+Responsive mobile layout verified at `375×812` with collapsible navigation, stacked profile actions, and metric grid cards.
+
+### Route Reference
+
+- `/` — Landing page & historical demo catalog preview ([`landing-page.png`](docs/screenshots/landing-page.png))
+- `/profile` — Company profile setup, project track record, financials, and custom certifications ([`company-profile.png`](docs/screenshots/company-profile.png))
+- `/dashboard` — Match tier metrics, profile completeness, and filtered opportunities ([`dashboard.png`](docs/screenshots/dashboard.png), [`dashboard-mobile.png`](docs/screenshots/dashboard-mobile.png))
+- `/tenders` — Full procurement directory with deadline lifecycle & dynamic filters ([`tender-directory.png`](docs/screenshots/tender-directory.png))
+- `/tenders/[id]` — Profile match breakdown, points modal, bid checklist, and hardened PDF uploader ([`tender-details.png`](docs/screenshots/tender-details.png), [`document-upload.png`](docs/screenshots/document-upload.png))
+- `/tenders/[id]/analysis` — Post-upload clause-by-clause extracted eligibility report, verified PDF quotes, dates, EMD, and risk flags (rendered after uploading a text-based PDF from `/tenders/[id]`)
 
 ---
 
