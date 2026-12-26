@@ -29,6 +29,11 @@ export function MatchBadge({
         "bg-amber-50 text-amber-800 border-amber-200 ring-1 ring-amber-500/15";
       Icon = AlertTriangle;
       break;
+    case "Needs Review":
+      styleClasses =
+        "bg-orange-50 text-orange-700 border-orange-200 ring-1 ring-orange-500/15";
+      Icon = AlertTriangle;
+      break;
     case "Low Match":
       styleClasses =
         "bg-slate-100 text-slate-700 border-slate-200 ring-1 ring-slate-500/15";

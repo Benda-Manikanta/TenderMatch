@@ -1,14 +1,17 @@
-
 "use client";
 
 import React, { useState, useMemo } from "react";
 import { MOCK_TENDERS } from "@/data/mockTenders";
+import { useProfile } from "@/lib/storage";
+import { evaluateAllTenders, filterAndSortTenders } from "@/lib/matcher";
 import { SearchBar } from "@/components/SearchBar";
 import { FilterControls } from "@/components/FilterControls";
 import { TenderCard } from "@/components/TenderCard";
 import { Files, SearchX } from "lucide-react";
 
 export default function TendersCatalogPage() {
+  const profile = useProfile();
+
   const [searchQuery, setSearchQuery] = useState("");
   const [category, setCategory] = useState("");
   const [location, setLocation] = useState("");
@@ -37,63 +40,31 @@ export default function TendersCatalogPage() {
     sortBy !== "closing_soon"
   );
 
+  // Dynamically evaluate all tenders using the canonical matching engine
+  const tendersWithAnalysis = useMemo(() => {
+    return evaluateAllTenders(MOCK_TENDERS, profile);
+  }, [profile]);
+
   const filteredTenders = useMemo(() => {
-    return MOCK_TENDERS.filter((tender) => {
-      // Search
-      if (searchQuery.trim()) {
-        const q = searchQuery.toLowerCase();
-        const matchTitle = tender.title.toLowerCase().includes(q);
-        const matchOrg = tender.organization.toLowerCase().includes(q);
-        const matchDesc = tender.description.toLowerCase().includes(q);
-        const matchRef = tender.tenderNumber.toLowerCase().includes(q);
-        if (!matchTitle && !matchOrg && !matchDesc && !matchRef) return false;
-      }
-
-      // Category
-      if (category && tender.category !== category) {
-        return false;
-      }
-
-      // Location
-      if (location) {
-        const tenderLoc = tender.location.toLowerCase();
-        const filterLoc = location.toLowerCase();
-        if (!tenderLoc.includes(filterLoc) && !filterLoc.includes(tenderLoc)) {
-          return false;
-        }
-      }
-
-      // Match Status
-      if (matchStatus && tender.matchStatus !== matchStatus) {
-        return false;
-      }
-
-      // Score range
-      if (scoreRange === "90_plus" && tender.matchPercentage < 90) return false;
-      if (scoreRange === "75_89" && (tender.matchPercentage < 75 || tender.matchPercentage > 89)) return false;
-      if (scoreRange === "50_74" && (tender.matchPercentage < 50 || tender.matchPercentage > 74)) return false;
-      if (scoreRange === "below_50" && tender.matchPercentage >= 50) return false;
-
-      // Worth reviewing
-      if (worthReviewingOnly && tender.matchPercentage < 75) return false;
-
-      return true;
-    }).sort((a, b) => {
-      if (sortBy === "best_match") {
-        return b.matchPercentage - a.matchPercentage;
-      }
-      if (sortBy === "closing_soon") {
-        return new Date(a.closingDate).getTime() - new Date(b.closingDate).getTime();
-      }
-      if (sortBy === "highest_value") {
-        return b.estimatedValue - a.estimatedValue;
-      }
-      if (sortBy === "lowest_value") {
-        return a.estimatedValue - b.estimatedValue;
-      }
-      return 0;
+    return filterAndSortTenders(tendersWithAnalysis, {
+      searchQuery,
+      category,
+      location,
+      matchStatus,
+      scoreRange,
+      worthReviewingOnly,
+      sortBy,
     });
-  }, [searchQuery, category, location, matchStatus, scoreRange, worthReviewingOnly, sortBy]);
+  }, [
+    tendersWithAnalysis,
+    searchQuery,
+    category,
+    location,
+    matchStatus,
+    scoreRange,
+    worthReviewingOnly,
+    sortBy,
+  ]);
 
   return (
     <div className="bg-slate-50 min-h-screen py-8 sm:py-10">
@@ -148,8 +119,14 @@ export default function TendersCatalogPage() {
         {/* Grid */}
         {filteredTenders.length > 0 ? (
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-            {filteredTenders.map((tender) => (
-              <TenderCard key={tender.id} tender={tender} />
+            {filteredTenders.map(({ tender, analysis, score, status }) => (
+              <TenderCard
+                key={tender.id}
+                tender={tender}
+                matchScore={score}
+                matchStatus={status}
+                matchAnalysis={analysis}
+              />
             ))}
           </div>
         ) : (

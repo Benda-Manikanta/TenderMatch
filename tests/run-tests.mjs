@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
@@ -50,10 +50,15 @@ Module._resolveFilename = function (request, parent, isMain, options) {
 `
   );
 
-  const compiledTestFile = path.join(outDir, "tests", "pdf-upload.test.js");
+  const compiledTestsDir = path.join(outDir, "tests");
+  const testFiles = readdirSync(compiledTestsDir)
+    .filter((f) => f.endsWith(".test.js"))
+    .sort()
+    .map((f) => path.join(compiledTestsDir, f));
+
   const testRun = spawnSync(
     process.execPath,
-    ["-r", aliasHookPath, "--test", compiledTestFile],
+    ["-r", aliasHookPath, "--test", ...testFiles],
     { cwd: projectRoot, stdio: "inherit" }
   );
 

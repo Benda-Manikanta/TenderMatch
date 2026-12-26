@@ -117,12 +117,14 @@ export interface ProfileCompleteness {
   isComplete: boolean;
 }
 
+export type ScoreRangeFilter = "all" | "80_100" | "60_79" | "50_59" | "below_50";
+
 export interface FilterOptions {
   searchQuery: string;
   category: string;
   location: string;
   matchStatus: string;
-  scoreRange: string; // "all" | "90_plus" | "75_89" | "50_74" | "below_50"
+  scoreRange: ScoreRangeFilter | string;
   worthReviewingOnly: boolean;
   sortBy: "best_match" | "closing_soon" | "highest_value" | "lowest_value";
 }

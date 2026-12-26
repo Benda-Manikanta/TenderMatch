@@ -55,9 +55,9 @@ const MATCH_STATUSES = [
 
 const SCORE_RANGES = [
   { label: "All Match Scores", value: "all" },
-  { label: "90+ Excellent Match", value: "90_plus" },
-  { label: "75–89 Strong Match", value: "75_89" },
-  { label: "50–74 Potential Match", value: "50_74" },
+  { label: "80–100 Strong Match", value: "80_100" },
+  { label: "60–79 Potential Match", value: "60_79" },
+  { label: "50–59 Needs Review", value: "50_59" },
   { label: "Below 50 Low Match", value: "below_50" },
 ];
 

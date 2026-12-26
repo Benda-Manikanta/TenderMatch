@@ -4,7 +4,11 @@ import React, { useState, useMemo } from "react";
 import { MOCK_TENDERS } from "@/data/mockTenders";
 import { DEFAULT_COMPANY_PROFILE } from "@/data/defaultProfile";
 import { useProfile, saveStoredProfile } from "@/lib/storage";
-import { evaluateEligibility, calculateProfileCompleteness } from "@/lib/matcher";
+import {
+  calculateProfileCompleteness,
+  evaluateAllTenders,
+  filterAndSortTenders,
+} from "@/lib/matcher";
 import { DashboardHeader } from "@/components/DashboardHeader";
 import { SearchBar } from "@/components/SearchBar";
 import { FilterControls } from "@/components/FilterControls";
@@ -54,81 +58,20 @@ export default function DashboardPage() {
 
   // Calculate dynamic analysis for each tender against active profile
   const tendersWithAnalysis = useMemo(() => {
-    return MOCK_TENDERS.map((tender) => {
-      const analysis = evaluateEligibility(tender, profile);
-      return {
-        tender,
-        analysis,
-        score: analysis.score,
-        status: analysis.status,
-      };
-    });
+    return evaluateAllTenders(MOCK_TENDERS, profile);
   }, [profile]);
 
-  // Filter & Sort
+  // Filter & Sort using canonical matching helper
   const filteredTenders = useMemo(() => {
-    return tendersWithAnalysis
-      .filter(({ tender, analysis, score, status }) => {
-        // Search
-        if (searchQuery.trim()) {
-          const q = searchQuery.toLowerCase();
-          const matchTitle = tender.title.toLowerCase().includes(q);
-          const matchOrg = tender.organization.toLowerCase().includes(q);
-          const matchDesc = tender.description.toLowerCase().includes(q);
-          const matchRef = tender.tenderNumber.toLowerCase().includes(q);
-          if (!matchTitle && !matchOrg && !matchDesc && !matchRef) return false;
-        }
-
-        // Category
-        if (category && tender.category !== category) {
-          return false;
-        }
-
-        // Location
-        if (location) {
-          const tenderLoc = tender.location.toLowerCase();
-          const filterLoc = location.toLowerCase();
-          if (!tenderLoc.includes(filterLoc) && !filterLoc.includes(tenderLoc)) {
-            return false;
-          }
-        }
-
-        // Match Status
-        if (matchStatus && status !== matchStatus) {
-          return false;
-        }
-
-        // Score Range Filter
-        if (scoreRange === "90_plus" && score < 90) return false;
-        if (scoreRange === "75_89" && (score < 75 || score > 89)) return false;
-        if (scoreRange === "50_74" && (score < 50 || score > 74)) return false;
-        if (scoreRange === "below_50" && score >= 50) return false;
-
-        // Show only tenders worth reviewing (score >= 75)
-        if (worthReviewingOnly && !analysis.worthReviewing) {
-          return false;
-        }
-
-        return true;
-      })
-      .sort((a, b) => {
-        if (sortBy === "best_match") {
-          return b.score - a.score;
-        }
-        if (sortBy === "closing_soon") {
-          return (
-            new Date(a.tender.closingDate).getTime() -
-            new Date(b.tender.closingDate).getTime()
-          );
-        }
-        if (sortBy === "highest_value") {
-          return b.tender.estimatedValue - a.tender.estimatedValue;
-        }
-        if (sortBy === "lowest_value") {
-          return a.tender.estimatedValue - b.tender.estimatedValue;
-        }
-        return 0;
-      });
+    return filterAndSortTenders(tendersWithAnalysis, {
+      searchQuery,
+      category,
+      location,
+      matchStatus,
+      scoreRange,
+      worthReviewingOnly,
+      sortBy,
+    });
   }, [
     tendersWithAnalysis,
     searchQuery,
