@@ -23,6 +23,42 @@ import {
   evaluateLocationMatch,
   evaluateTechnicalRequirement,
 } from "@/lib/eligibility";
+import { sanitizeLogError, sanitizeUntrustedText } from "@/lib/security/sanitize";
+
+const DEFAULT_AI_MODEL = "gpt-4o-mini";
+const SAFE_MODEL_PATTERN = /^[a-zA-Z0-9._:-]{1,64}$/;
+const DEFAULT_TIMEOUT_MS = 45000;
+const MIN_TIMEOUT_MS = 5000;
+const MAX_TIMEOUT_MS = 60000;
+const MAX_COMPLETION_TOKENS = 4096;
+
+export class OpenAIConfigError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "OpenAIConfigError";
+  }
+}
+
+export class OpenAIRateLimitError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "OpenAIRateLimitError";
+  }
+}
+
+export class OpenAITimeoutError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "OpenAITimeoutError";
+  }
+}
+
+export class OpenAIUpstreamError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "OpenAIUpstreamError";
+  }
+}
 
 /**
  * Real AI Document Analysis Provider using OpenAI.
@@ -40,11 +76,25 @@ export class OpenAIDocumentAnalysisProvider implements DocumentAnalysisProvider 
     // Server-only environment variable. NEVER use NEXT_PUBLIC_*
     const key = process.env.AI_API_KEY || process.env.OPENAI_API_KEY;
     if (!key || !key.trim()) {
-      throw new Error(
-        "Live AI analysis is not configured for this environment (AI_API_KEY missing). Please configure AI_API_KEY in your server environment or set DOCUMENT_ANALYSIS_PROVIDER=mock for prototype mode."
-      );
+      throw new OpenAIConfigError("Live AI provider credentials are not configured.");
     }
     return key.trim();
+  }
+
+  private getModelName(): string {
+    const raw = (process.env.AI_MODEL || "").trim();
+    if (!raw || !SAFE_MODEL_PATTERN.test(raw)) {
+      return DEFAULT_AI_MODEL;
+    }
+    return raw;
+  }
+
+  private getTimeoutMs(): number {
+    const raw = (process.env.AI_REQUEST_TIMEOUT_MS || "").trim();
+    if (!raw) return DEFAULT_TIMEOUT_MS;
+    const parsed = Number.parseInt(raw, 10);
+    if (!Number.isFinite(parsed)) return DEFAULT_TIMEOUT_MS;
+    return Math.min(MAX_TIMEOUT_MS, Math.max(MIN_TIMEOUT_MS, parsed));
   }
 
   async analyzeDocument(input: DocumentAnalysisInput): Promise<TenderDocumentAnalysis> {
@@ -76,7 +126,8 @@ export class OpenAIDocumentAnalysisProvider implements DocumentAnalysisProvider 
 
     // 3. Stage 1: OpenAI Structured Extraction
     onProgress?.("analyzing");
-    const model = process.env.AI_MODEL || "gpt-4o-mini";
+    const model = this.getModelName();
+    const timeoutMs = this.getTimeoutMs();
     const promptText = buildExtractionUserPrompt(
       tenderTitle,
       category,
@@ -84,7 +135,7 @@ export class OpenAIDocumentAnalysisProvider implements DocumentAnalysisProvider 
     );
 
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 45000); // 45s timeout
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
     let rawFacts: ExtractedTenderFacts;
     let totalTokens = 0;
@@ -100,6 +151,7 @@ export class OpenAIDocumentAnalysisProvider implements DocumentAnalysisProvider 
           model,
           response_format: { type: "json_object" },
           temperature: 0.1,
+          max_tokens: MAX_COMPLETION_TOKENS,
           messages: [
             { role: "system", content: TENDER_ANALYSIS_SYSTEM_PROMPT },
             { role: "user", content: promptText },
@@ -111,51 +163,80 @@ export class OpenAIDocumentAnalysisProvider implements DocumentAnalysisProvider 
       clearTimeout(timeoutId);
 
       if (!response.ok) {
-        let errorDetails = "";
-        try {
-          const errJson = await response.json();
-          errorDetails = errJson.error?.message || response.statusText;
-        } catch {
-          errorDetails = response.statusText;
-        }
+        console.error(
+          `[TenderMatch OpenAI] Upstream request rejected with HTTP ${response.status} for model ${model}`
+        );
 
-        if (response.status === 401) {
-          throw new Error(
-            "AI Provider authentication failed. Please verify the server-side AI_API_KEY configuration."
-          );
+        if (response.status === 401 || response.status === 403) {
+          throw new OpenAIConfigError("AI provider authentication failed.");
         } else if (response.status === 429) {
-          throw new Error(
-            "AI Provider rate limit or quota exceeded. Please try again later."
-          );
+          throw new OpenAIRateLimitError("AI provider rate limit or quota exceeded.");
         } else {
-          throw new Error(`AI Provider returned error ${response.status}: ${errorDetails}`);
+          throw new OpenAIUpstreamError(
+            `AI provider returned upstream status ${response.status}.`
+          );
         }
       }
 
-      const completion = await response.json();
-      const content = completion.choices?.[0]?.message?.content;
-      if (!content) {
-        throw new Error("AI provider returned an empty completion response.");
+      const completion = (await response.json()) as {
+        choices?: Array<{
+          finish_reason?: string;
+          message?: { content?: string };
+        }>;
+        usage?: {
+          prompt_tokens?: number;
+          completion_tokens?: number;
+          total_tokens?: number;
+        };
+      };
+
+      const choice = completion.choices?.[0];
+      if (choice?.finish_reason === "length") {
+        throw new OpenAIUpstreamError("AI completion was truncated before valid JSON completed.");
       }
 
-      // Record token usage and estimated cost
+      const content = choice?.message?.content;
+      if (!content) {
+        throw new OpenAIUpstreamError("AI provider returned an empty completion response.");
+      }
+
       const usage = completion.usage;
       const promptTokens = usage?.prompt_tokens || 0;
       const completionTokens = usage?.completion_tokens || 0;
       totalTokens = usage?.total_tokens || 0;
-      const approxCostUSD = (promptTokens * 0.15 + completionTokens * 0.6) / 1000000;
       console.log(
-        `[TenderMatch OpenAI] Token Usage: ${totalTokens} total tokens (prompt: ${promptTokens}, completion: ${completionTokens}), estimated cost: $${approxCostUSD.toFixed(5)}`
+        `[TenderMatch OpenAI] Completed extraction via ${model}: ${totalTokens} tokens (prompt: ${promptTokens}, completion: ${completionTokens})`
       );
 
-      rawFacts = JSON.parse(content) as ExtractedTenderFacts;
+      try {
+        rawFacts = JSON.parse(content) as ExtractedTenderFacts;
+      } catch {
+        throw new OpenAIUpstreamError("AI provider returned invalid JSON payload.");
+      }
     } catch (apiErr: unknown) {
       clearTimeout(timeoutId);
       if (apiErr instanceof Error && apiErr.name === "AbortError") {
-        throw new Error("AI document extraction request timed out after 45 seconds.");
+        throw new OpenAITimeoutError("AI document extraction request timed out.");
       }
-      throw apiErr;
+      if (
+        apiErr instanceof OpenAIConfigError ||
+        apiErr instanceof OpenAIRateLimitError ||
+        apiErr instanceof OpenAITimeoutError ||
+        apiErr instanceof OpenAIUpstreamError
+      ) {
+        throw apiErr;
+      }
+      console.error("[TenderMatch OpenAI] Fetch error:", sanitizeLogError(apiErr));
+      throw new OpenAIUpstreamError("Unable to complete upstream AI request.");
     }
+
+    // Sanitize untrusted LLM string outputs before comparison/persistence
+    rawFacts = {
+      ...rawFacts,
+      tenderTitle: sanitizeUntrustedText(rawFacts.tenderTitle || "", 300),
+      issuingAuthority: sanitizeUntrustedText(rawFacts.issuingAuthority || "", 200),
+      tenderSummary: sanitizeUntrustedText(rawFacts.tenderSummary || "", 1500),
+    };
 
     // 4. Stage 2: Compare Extracted Facts with Company Profile using shared helpers
     const analyzed = this.evaluateEligibility(
@@ -173,10 +254,8 @@ export class OpenAIDocumentAnalysisProvider implements DocumentAnalysisProvider 
     // 5. Schema Validation Check
     const validation = validateDocumentAnalysis(analyzed);
     if (!validation.valid || !validation.data) {
-      console.error("[OpenAI Provider] Schema validation failed:", validation.errors);
-      throw new Error(
-        `AI extraction output failed schema validation: ${validation.errors?.join("; ")}`
-      );
+      console.error("[OpenAI Provider] Schema validation failed.");
+      throw new OpenAIUpstreamError("AI extraction output failed schema validation.");
     }
 
     return validation.data;

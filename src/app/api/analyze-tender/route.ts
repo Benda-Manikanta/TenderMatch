@@ -1,8 +1,13 @@
 import { NextRequest, NextResponse } from "next/server";
 import { runDocumentAnalysis, DocumentAnalysisValidationError } from "@/lib/ai/service";
 import { getActiveProviderInfo } from "@/lib/ai/provider";
+import {
+  OpenAIConfigError,
+  OpenAIRateLimitError,
+  OpenAITimeoutError,
+  OpenAIUpstreamError,
+} from "@/lib/ai/openaiProvider";
 import { MOCK_TENDERS } from "@/data/mockTenders";
-import { CompanyProfile } from "@/types";
 import {
   formatFileSize,
   MAX_PDF_FILE_SIZE_BYTES,
@@ -11,15 +16,54 @@ import {
 } from "@/lib/document/pdfValidator";
 import {
   PdfEncryptedError,
+  PdfLimitError,
   PdfNoTextError,
   PdfStructureError,
   verifyPdfStructure,
 } from "@/lib/document/pdfExtractor";
+import {
+  MAX_MULTIPART_CONTENT_LENGTH_BYTES,
+  sanitizeFileName,
+  sanitizeLogError,
+  validateAndSanitizeCompanyProfile,
+  validateClientMetadata,
+  validateTenderIdInput,
+} from "@/lib/security/sanitize";
+import {
+  acquireInFlightAnalysisLock,
+  buildDocumentFingerprint,
+  consumeAnalysisRateLimit,
+  getClientIdentifier,
+  releaseInFlightAnalysisLock,
+} from "@/lib/security/rateLimiter";
 
 interface SanitizedApiError {
   status: number;
   code: string;
   error: string;
+}
+
+const SECURE_JSON_HEADERS = {
+  "Cache-Control": "no-store",
+  "X-Content-Type-Options": "nosniff",
+} as const;
+
+function jsonError(
+  error: string,
+  code: string,
+  status: number,
+  extraHeaders?: Record<string, string>
+) {
+  return NextResponse.json(
+    { error, code },
+    {
+      status,
+      headers: {
+        ...SECURE_JSON_HEADERS,
+        ...extraHeaders,
+      },
+    }
+  );
 }
 
 /**
@@ -51,12 +95,53 @@ function sanitizeAnalysisError(err: unknown): SanitizedApiError {
     };
   }
 
-  if (err instanceof DocumentAnalysisValidationError) {
+  if (err instanceof PdfLimitError) {
+    return {
+      status: 422,
+      code: "PDF_LIMIT_EXCEEDED",
+      error: err.message,
+    };
+  }
+
+  if (err instanceof OpenAIConfigError) {
+    return {
+      status: 503,
+      code: "AI_SERVICE_UNAVAILABLE",
+      error:
+        "Live AI document analysis is temporarily unavailable due to server configuration. Please try again later.",
+    };
+  }
+
+  if (err instanceof OpenAIRateLimitError) {
+    return {
+      status: 429,
+      code: "AI_RATE_LIMITED",
+      error:
+        "The document analysis service is temporarily busy. Please try again in a moment.",
+    };
+  }
+
+  if (err instanceof OpenAITimeoutError) {
+    return {
+      status: 504,
+      code: "AI_TIMEOUT",
+      error:
+        "Document analysis timed out before completing. Please try again or upload a smaller PDF.",
+    };
+  }
+
+  if (
+    err instanceof OpenAIUpstreamError ||
+    err instanceof DocumentAnalysisValidationError
+  ) {
     return {
       status: 502,
-      code: "AI_OUTPUT_INVALID",
+      code:
+        err instanceof DocumentAnalysisValidationError
+          ? "AI_OUTPUT_INVALID"
+          : "AI_PROCESSING_FAILED",
       error:
-        "The document analysis service returned an incomplete structure. Please try again.",
+        "Document analysis could not be completed by the AI processor. Please try again.",
     };
   }
 
@@ -125,59 +210,37 @@ function sanitizeAnalysisError(err: unknown): SanitizedApiError {
   };
 }
 
-function parseOptionalProfile(
-  rawProfile: FormDataEntryValue | null
-): { ok: true; profile: CompanyProfile | null } | { ok: false; error: string } {
-  if (rawProfile === null) {
-    return { ok: true, profile: null };
-  }
-
-  if (typeof rawProfile !== "string") {
-    return { ok: false, error: "Invalid companyProfile field format." };
-  }
-
-  const trimmed = rawProfile.trim();
-  if (!trimmed || trimmed === "null" || trimmed === "undefined") {
-    return { ok: true, profile: null };
-  }
-
-  try {
-    const parsed: unknown = JSON.parse(trimmed);
-    if (parsed === null) {
-      return { ok: true, profile: null };
-    }
-    if (typeof parsed !== "object" || Array.isArray(parsed)) {
-      return {
-        ok: false,
-        error: "Invalid companyProfile payload: expected a JSON object.",
-      };
-    }
-    return { ok: true, profile: parsed as CompanyProfile };
-  } catch {
-    return { ok: false, error: "Invalid JSON format for companyProfile." };
-  }
-}
-
 export async function POST(request: NextRequest) {
+  let activeLockKey: string | null = null;
+  let lockTransferredToStream = false;
+
   try {
-    const contentType = request.headers.get("content-type") || "";
+    // 1. Validate Content-Type and upper request Content-Length before buffering body
+    const contentType = (request.headers.get("content-type") || "").toLowerCase();
     if (!contentType.includes("multipart/form-data")) {
-      return NextResponse.json(
-        { error: "Content-Type must be multipart/form-data", code: "BAD_REQUEST" },
-        { status: 400 }
-      );
+      return jsonError("Content-Type must be multipart/form-data", "BAD_REQUEST", 400);
+    }
+
+    const contentLengthHeader = request.headers.get("content-length");
+    if (contentLengthHeader) {
+      const declaredLen = Number.parseInt(contentLengthHeader, 10);
+      if (Number.isFinite(declaredLen) && declaredLen > MAX_MULTIPART_CONTENT_LENGTH_BYTES) {
+        return jsonError(
+          "Upload request exceeds the maximum allowed payload size.",
+          "PAYLOAD_TOO_LARGE",
+          413
+        );
+      }
     }
 
     let formData: FormData;
     try {
       formData = await request.formData();
     } catch {
-      return NextResponse.json(
-        {
-          error: "Invalid or malformed upload payload. Please select a valid PDF and try again.",
-          code: "MALFORMED_FORM_DATA",
-        },
-        { status: 400 }
+      return jsonError(
+        "Invalid or malformed upload payload. Please select a valid PDF and try again.",
+        "MALFORMED_FORM_DATA",
+        400
       );
     }
 
@@ -186,39 +249,36 @@ export async function POST(request: NextRequest) {
     const profileEntry = formData.get("companyProfile");
     const metadataEntry = formData.get("metadata");
 
-    // 1. Validate tenderId
-    if (typeof tenderIdEntry !== "string" || !tenderIdEntry.trim()) {
-      return NextResponse.json(
-        { error: "Missing required parameter: tenderId", code: "MISSING_TENDER_ID" },
-        { status: 400 }
-      );
+    // 2. Validate tenderId against format and catalog
+    const tenderIdCheck = validateTenderIdInput(tenderIdEntry);
+    if (!tenderIdCheck.ok) {
+      return jsonError(tenderIdCheck.error, tenderIdCheck.code, 400);
     }
 
-    const tender = MOCK_TENDERS.find((t) => t.id === tenderIdEntry.trim());
+    const tender = MOCK_TENDERS.find((t) => t.id === tenderIdCheck.tenderId);
     if (!tender) {
-      return NextResponse.json(
-        { error: "The requested tender record could not be found.", code: "TENDER_NOT_FOUND" },
-        { status: 404 }
+      return jsonError(
+        "The requested tender record could not be found.",
+        "TENDER_NOT_FOUND",
+        404
       );
     }
 
-    // 2. Validate file presence and metadata before reading full bytes
+    // 3. Validate file presence and metadata before reading full bytes
     if (
       !fileEntry ||
       typeof fileEntry !== "object" ||
       !("arrayBuffer" in fileEntry)
     ) {
-      return NextResponse.json(
-        {
-          error: "Missing required file: A PDF document must be uploaded.",
-          code: "MISSING_FILE",
-        },
-        { status: 400 }
+      return jsonError(
+        "Missing required file: A PDF document must be uploaded.",
+        "MISSING_FILE",
+        400
       );
     }
 
     const file = fileEntry as File;
-    const fileName = file.name || "tender_document.pdf";
+    const fileName = sanitizeFileName(file.name);
 
     const metaValidation = validatePdfMetadata({
       name: fileName,
@@ -226,47 +286,44 @@ export async function POST(request: NextRequest) {
       size: file.size,
     });
     if (!metaValidation.valid) {
-      return NextResponse.json(
-        { error: metaValidation.error, code: metaValidation.code },
-        { status: metaValidation.status || 400 }
+      return jsonError(
+        metaValidation.error || "Invalid PDF file metadata.",
+        metaValidation.code || "INVALID_PDF",
+        metaValidation.status || 400
       );
     }
 
-    // 3. Validate optional company profile (guest mode allowed with null profile)
-    const profileResult = parseOptionalProfile(profileEntry);
+    // 4. Validate and sanitize optional company profile (preserves guest mode)
+    const profileResult = validateAndSanitizeCompanyProfile(profileEntry);
     if (!profileResult.ok) {
-      return NextResponse.json(
-        { error: profileResult.error, code: "INVALID_COMPANY_PROFILE" },
-        { status: 400 }
+      return jsonError(
+        profileResult.error,
+        profileResult.code,
+        profileResult.status
       );
     }
 
-    // 4. Parse optional metadata
-    let metadata: Record<string, unknown> = {};
-    if (typeof metadataEntry === "string" && metadataEntry.trim()) {
-      try {
-        const parsedMeta: unknown = JSON.parse(metadataEntry);
-        if (parsedMeta && typeof parsedMeta === "object" && !Array.isArray(parsedMeta)) {
-          metadata = parsedMeta as Record<string, unknown>;
-        }
-      } catch {
-        // non-fatal for optional metadata
-      }
+    // 5. Validate client metadata without trusting tender overrides
+    const metadataResult = validateClientMetadata(metadataEntry);
+    if (!metadataResult.ok) {
+      return jsonError(
+        metadataResult.error,
+        metadataResult.code,
+        metadataResult.status
+      );
     }
 
-    // 5. Read in-memory buffer and verify exact byte size, "%PDF-" signature, and PDF structure
+    // 6. Read in-memory buffer and verify exact byte size & "%PDF-" magic signature
     const arrayBuffer = await file.arrayBuffer();
     const bytes = new Uint8Array(arrayBuffer);
 
     if (bytes.byteLength > MAX_PDF_FILE_SIZE_BYTES) {
-      return NextResponse.json(
-        {
-          error: `File exceeds the 20 MB size limit (received: ${formatFileSize(
-            bytes.byteLength
-          )}).`,
-          code: "FILE_TOO_LARGE",
-        },
-        { status: 413 }
+      return jsonError(
+        `File exceeds the 20 MB size limit (received: ${formatFileSize(
+          bytes.byteLength
+        )}).`,
+        "FILE_TOO_LARGE",
+        413
       );
     }
 
@@ -276,21 +333,56 @@ export async function POST(request: NextRequest) {
       reportedSize: file.size,
     });
     if (!bufferValidation.valid) {
-      return NextResponse.json(
-        { error: bufferValidation.error, code: bufferValidation.code },
-        { status: bufferValidation.status || 400 }
+      return jsonError(
+        bufferValidation.error || "Invalid PDF signature.",
+        bufferValidation.code || "INVALID_PDF_SIGNATURE",
+        bufferValidation.status || 400
       );
     }
 
+    // 7. Enforce duplicate in-flight lock and sliding-window rate limits BEFORE PDF structure parsing / AI calls
+    const clientKey = getClientIdentifier(request);
+    const lockKey = buildDocumentFingerprint(clientKey, tender.id, bytes);
+
+    if (!acquireInFlightAnalysisLock(lockKey)) {
+      return jsonError(
+        "An analysis request for this document is already in progress. Please wait for it to finish.",
+        "DUPLICATE_IN_FLIGHT_REQUEST",
+        429,
+        { "Retry-After": "5" }
+      );
+    }
+    activeLockKey = lockKey;
+
+    const rateDecision = consumeAnalysisRateLimit(clientKey);
+    const rateHeaders = {
+      "X-RateLimit-Limit": String(rateDecision.limit),
+      "X-RateLimit-Remaining": String(rateDecision.remaining),
+      "X-RateLimit-Reset": String(Math.ceil(rateDecision.resetAtMs / 1000)),
+    };
+
+    if (!rateDecision.allowed) {
+      return jsonError(
+        "Too many document analysis requests. Please wait before submitting another PDF.",
+        "RATE_LIMIT_EXCEEDED",
+        429,
+        {
+          ...rateHeaders,
+          "Retry-After": String(rateDecision.retryAfterSeconds),
+        }
+      );
+    }
+
+    // 8. Verify PDF structure, encryption, and safe page limits
     try {
       await verifyPdfStructure(bytes);
     } catch (pdfErr: unknown) {
-      console.error("[TenderMatch API] PDF structure check failed:", pdfErr);
-      const safe = sanitizeAnalysisError(pdfErr);
-      return NextResponse.json(
-        { error: safe.error, code: safe.code },
-        { status: safe.status }
+      console.error(
+        "[TenderMatch API] PDF structure check failed:",
+        sanitizeLogError(pdfErr)
       );
+      const safe = sanitizeAnalysisError(pdfErr);
+      return jsonError(safe.error, safe.code, safe.status, rateHeaders);
     }
 
     const buffer = Buffer.from(arrayBuffer);
@@ -304,17 +396,21 @@ export async function POST(request: NextRequest) {
       },
       profile: profileResult.profile,
       metadata: {
-        ...metadata,
+        ...metadataResult.metadata,
         tenderTitle: tender.title,
         tenderCategory: tender.category,
+        tenderLocation: tender.location,
         tenderValue: tender.estimatedValueFormatted,
       },
     };
 
-    // 6. Optional NDJSON progress stream for genuine client processing states
+    // 9. Optional NDJSON progress stream for genuine client processing states
     const acceptHeader = request.headers.get("accept") || "";
     if (acceptHeader.includes("application/x-ndjson")) {
       const encoder = new TextEncoder();
+      const lockToRelease = activeLockKey;
+      lockTransferredToStream = true;
+
       const stream = new ReadableStream<Uint8Array>({
         async start(controller) {
           let closed = false;
@@ -345,7 +441,10 @@ export async function POST(request: NextRequest) {
               providerInfo,
             });
           } catch (err: unknown) {
-            console.error("[TenderMatch API] Streaming error in /api/analyze-tender:", err);
+            console.error(
+              "[TenderMatch API] Streaming error in /api/analyze-tender:",
+              sanitizeLogError(err)
+            );
             const safe = sanitizeAnalysisError(err);
             emit({
               stage: "failed",
@@ -354,6 +453,9 @@ export async function POST(request: NextRequest) {
               error: safe.error,
             });
           } finally {
+            if (lockToRelease) {
+              releaseInFlightAnalysisLock(lockToRelease);
+            }
             if (!closed) {
               closed = true;
               try {
@@ -364,18 +466,25 @@ export async function POST(request: NextRequest) {
             }
           }
         },
+        cancel() {
+          if (lockToRelease) {
+            releaseInFlightAnalysisLock(lockToRelease);
+          }
+        },
       });
 
       return new Response(stream, {
         status: 200,
         headers: {
           "Content-Type": "application/x-ndjson; charset=utf-8",
-          "Cache-Control": "no-cache, no-transform",
+          "Cache-Control": "no-cache, no-store, no-transform",
+          "X-Content-Type-Options": "nosniff",
+          ...rateHeaders,
         },
       });
     }
 
-    // 7. Standard JSON execution
+    // 10. Standard JSON execution
     const analysis = await runDocumentAnalysis(analysisInput);
     const providerInfo = getActiveProviderInfo();
 
@@ -385,14 +494,24 @@ export async function POST(request: NextRequest) {
         analysis,
         providerInfo,
       },
-      { status: 200 }
+      {
+        status: 200,
+        headers: {
+          ...SECURE_JSON_HEADERS,
+          ...rateHeaders,
+        },
+      }
     );
   } catch (err: unknown) {
-    console.error("[TenderMatch API] Error in /api/analyze-tender:", err);
-    const safe = sanitizeAnalysisError(err);
-    return NextResponse.json(
-      { error: safe.error, code: safe.code },
-      { status: safe.status }
+    console.error(
+      "[TenderMatch API] Error in /api/analyze-tender:",
+      sanitizeLogError(err)
     );
+    const safe = sanitizeAnalysisError(err);
+    return jsonError(safe.error, safe.code, safe.status);
+  } finally {
+    if (activeLockKey && !lockTransferredToStream) {
+      releaseInFlightAnalysisLock(activeLockKey);
+    }
   }
 }

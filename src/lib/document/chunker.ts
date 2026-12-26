@@ -118,18 +118,30 @@ export function buildTenderAnalysisContext(
   const selectedPagesMap = new Map<number, ExtractedPdfPage>();
   let currentChars = 0;
 
-  // Always ensure Page 1 is included
+  // Always ensure Page 1 is included without exceeding maxTotalChars
   const page1 = pages.find((p) => p.pageNumber === 1);
+  let wasPageTruncated = false;
   if (page1) {
-    selectedPagesMap.set(1, page1);
-    currentChars += page1.charCount;
+    if (page1.charCount > maxTotalChars) {
+      const clippedText = page1.text.slice(0, maxTotalChars);
+      selectedPagesMap.set(1, {
+        ...page1,
+        text: clippedText,
+        charCount: clippedText.length,
+      });
+      currentChars += clippedText.length;
+      wasPageTruncated = true;
+    } else {
+      selectedPagesMap.set(1, page1);
+      currentChars += page1.charCount;
+    }
   }
 
   for (const item of candidatePages) {
     if (selectedPagesMap.has(item.page.pageNumber)) continue;
 
     if (currentChars + item.page.charCount > maxTotalChars) {
-      // If adding this page exceeds the limit, stop
+      // If adding this page exceeds the limit, skip it
       continue;
     }
 
@@ -151,7 +163,7 @@ export function buildTenderAnalysisContext(
     contextText,
     totalPages,
     includedPages,
-    isTruncated: true,
+    isTruncated: wasPageTruncated || includedPages.length < pages.length,
     totalChars: currentChars,
   };
 }

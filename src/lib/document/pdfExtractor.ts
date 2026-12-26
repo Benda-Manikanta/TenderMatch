@@ -1,5 +1,10 @@
 import { extractText, getDocumentProxy } from "unpdf";
 import { hasPdfMagicSignature } from "@/lib/document/pdfValidator";
+import { sanitizeLogError } from "@/lib/security/sanitize";
+
+export const MAX_PDF_PAGES = 200;
+export const MAX_EXTRACTED_TEXT_CHARS = 1_000_000;
+export const MAX_PAGE_TEXT_CHARS = 100_000;
 
 export interface ExtractedPdfPage {
   pageNumber: number; // 1-indexed
@@ -12,6 +17,13 @@ export interface ExtractedPdfDocument {
   pages: ExtractedPdfPage[];
   fullText: string;
   hasText: boolean;
+}
+
+export class PdfLimitError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "PdfLimitError";
+  }
 }
 
 export class PdfStructureError extends Error {
@@ -72,7 +84,8 @@ function classifyPdfParseError(err: unknown): Error {
   if (
     err instanceof PdfStructureError ||
     err instanceof PdfEncryptedError ||
-    err instanceof PdfNoTextError
+    err instanceof PdfNoTextError ||
+    err instanceof PdfLimitError
   ) {
     return err;
   }
@@ -129,6 +142,11 @@ export async function verifyPdfStructure(
     if (totalPages < 1) {
       throw new PdfStructureError("The uploaded PDF contains zero readable pages.");
     }
+    if (totalPages > MAX_PDF_PAGES) {
+      throw new PdfLimitError(
+        `The uploaded PDF has ${totalPages} pages, which exceeds the maximum supported limit of ${MAX_PDF_PAGES} pages.`
+      );
+    }
     return { totalPages };
   } catch (err: unknown) {
     throw classifyPdfParseError(err);
@@ -167,12 +185,33 @@ export async function extractPdfText(
     const rawPages: string[] = Array.isArray(result.text)
       ? result.text
       : [result.text];
+    const reportedPages = result.totalPages || rawPages.length;
 
+    if (reportedPages > MAX_PDF_PAGES || rawPages.length > MAX_PDF_PAGES) {
+      throw new PdfLimitError(
+        `The uploaded PDF exceeds the maximum supported limit of ${MAX_PDF_PAGES} pages.`
+      );
+    }
+
+    let runningChars = 0;
     const pages: ExtractedPdfPage[] = rawPages.map((pageText, idx) => {
-      const cleaned = (pageText || "")
+      let cleaned = (pageText || "")
+        .replace(/\u0000/g, "")
+        .replace(/[\x01-\x08\x0B\x0C\x0E-\x1F\x7F]/g, " ")
         .replace(/\r\n/g, "\n")
         .replace(/[ \t]+/g, " ")
         .trim();
+
+      if (cleaned.length > MAX_PAGE_TEXT_CHARS) {
+        cleaned = cleaned.slice(0, MAX_PAGE_TEXT_CHARS);
+      }
+
+      runningChars += cleaned.length;
+      if (runningChars > MAX_EXTRACTED_TEXT_CHARS) {
+        throw new PdfLimitError(
+          "Extracted PDF text exceeds the maximum safe processing limit."
+        );
+      }
 
       return {
         pageNumber: idx + 1,
@@ -195,14 +234,14 @@ export async function extractPdfText(
     }
 
     return {
-      totalPages: result.totalPages || pages.length,
+      totalPages: reportedPages,
       pages,
       fullText,
       hasText: true,
     };
   } catch (err: unknown) {
     const classified = classifyPdfParseError(err);
-    console.error("[TenderMatch PDF Extractor] Extraction failure:", classified.message);
+    console.error("[TenderMatch PDF Extractor] Extraction failure:", sanitizeLogError(classified));
     throw classified;
   }
 }
