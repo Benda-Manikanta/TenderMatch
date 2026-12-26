@@ -49,6 +49,8 @@ export interface CompanyProfile {
   operatingStates: string[]; // e.g. ["Maharashtra", "Karnataka", "Pan-India"]
   certifications: string[]; // e.g. ["MSME / Udyam", "GST Registered", "ISO 9001:2015", "Startup India (DPIIT)"]
   companyDescription: string;
+  largestProjectValueCrores?: number; // Optional highest completed project value in INR Crores
+  completedSimilarProjectsCount?: number; // Optional count of similar completed projects
   updatedAt?: string;
 }
 
